@@ -46,7 +46,7 @@ else:
 if TYPE_CHECKING:
     from ...data.beatmap import PerformanceBeatmap
 
-MAX_OBJECTS = 4096
+MAX_OBJECTS: int | None = None
 _MIN_DELTA = 25.0
 _NORMALISED_RADIUS = 50.0
 _NORMALISED_DIAMETER = 100.0
@@ -445,12 +445,12 @@ class StructuralFactors:
 
 def _parse_fast_bytes(
         data: bytes,
-        max_objects: int,
+        max_objects: int | None,
         cs_override: float | tuple[float, bool] | None = None,
         ar_override: float | tuple[float, bool] | None = None,
 ) -> FastBeatmap:
     array = _require_numpy()
-    if max_objects < 1:
+    if max_objects is not None and max_objects < 1:
         raise ValueError("max_objects must be positive")
 
     mode = 0
@@ -553,7 +553,7 @@ def _parse_fast_bytes(
             difficulty_times.append(point_time)
             difficulty_velocity.append(slider_velocity)
         elif section == b"[HitObjects]":
-            if len(times) >= max_objects:
+            if max_objects is not None and len(times) >= max_objects:
                 truncated = True
                 continue
             parts = line.split(b",")
@@ -843,16 +843,16 @@ def _require_numpy() -> Any:
 def _pack_map(
         beatmap: PerformanceBeatmap,
         *,
-        max_objects: int,
+        max_objects: int | None,
         radius: float,
         stack_threshold: float,
 ) -> PackedOsuMap:
     array = _require_numpy()
-    if max_objects < 1:
+    if max_objects is not None and max_objects < 1:
         raise ValueError("max_objects must be positive")
 
     source = beatmap.hit_objects
-    count = min(len(source), max_objects)
+    count = len(source) if max_objects is None else min(len(source), max_objects)
     time = array.empty(count, dtype=array.float32)
     end_time = array.empty(count, dtype=array.float32)
     x = array.empty(count, dtype=array.float32)
@@ -3127,7 +3127,7 @@ def calculate_fast(
         cs_override: float | tuple[float, bool] | None = None,
         hp_override: float | tuple[float, bool] | None = None,
         od_override: float | tuple[float, bool] | None = None,
-        max_objects: int = MAX_OBJECTS,
+        max_objects: int | None = MAX_OBJECTS,
         **_: Any,
 ) -> OsuDifficultyAttributes:
     """Calculate approximate osu! difficulty with packed arrays and Numba."""
@@ -3170,7 +3170,7 @@ def calculate_fast_factors(
         cs_override: float | tuple[float, bool] | None = None,
         hp_override: float | tuple[float, bool] | None = None,
         od_override: float | tuple[float, bool] | None = None,
-        max_objects: int = MAX_OBJECTS,
+        max_objects: int | None = MAX_OBJECTS,
         **_: Any,
 ) -> StructuralFactors:
     """Calculate the five independent structural factors for one prepared map."""
@@ -3209,7 +3209,7 @@ def calculate_fast_bytes(
         cs_override: float | tuple[float, bool] | None = None,
         hp_override: float | tuple[float, bool] | None = None,
         od_override: float | tuple[float, bool] | None = None,
-        max_objects: int = MAX_OBJECTS,
+        max_objects: int | None = MAX_OBJECTS,
         **_: Any,
 ) -> OsuDifficultyAttributes:
     """Parse only calculation-relevant sections and calculate packed difficulty."""
@@ -3246,7 +3246,7 @@ def calculate_fast_factors_bytes(
         cs_override: float | tuple[float, bool] | None = None,
         hp_override: float | tuple[float, bool] | None = None,
         od_override: float | tuple[float, bool] | None = None,
-        max_objects: int = MAX_OBJECTS,
+        max_objects: int | None = MAX_OBJECTS,
         **_: Any,
 ) -> StructuralFactors:
     """Parse and calculate independent structural factors for one map."""
@@ -3279,7 +3279,7 @@ def calculate_fast_stars_bytes(
         cs_override: float | tuple[float, bool] | None = None,
         hp_override: float | tuple[float, bool] | None = None,
         od_override: float | tuple[float, bool] | None = None,
-        max_objects: int = MAX_OBJECTS,
+        max_objects: int | None = MAX_OBJECTS,
 ) -> float:
     """Parse a native osu! beatmap and return only its star rating."""
     beatmap = _parse_fast_bytes(data, max_objects, cs_override, ar_override)
@@ -3308,7 +3308,7 @@ class FastDifficulty:
 
     __slots__ = ("_mods", "_ar", "_cs", "_hp", "_od", "_max_objects")
 
-    def __init__(self, max_objects: int = MAX_OBJECTS) -> None:
+    def __init__(self, max_objects: int | None = MAX_OBJECTS) -> None:
         self._mods: PerformanceMods | None = None
         self._ar: tuple[float, bool] | None = None
         self._cs: tuple[float, bool] | None = None

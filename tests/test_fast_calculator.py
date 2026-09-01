@@ -21,11 +21,11 @@ from parsecore.Performance.rulesets.osu.fast import (
 )
 
 
-def _calculator() -> FastDifficulty:
+def _calculator(max_objects: int | None = None) -> FastDifficulty:
     pytest.importorskip("numpy")
     pytest.importorskip("numba")
     return (
-        FastDifficulty()
+        FastDifficulty(max_objects=max_objects)
         .mods(0)
         .ar(10.0, fixed=True)
         .cs(4.0, fixed=True)
@@ -91,7 +91,7 @@ def test_fast_calculator_returns_five_independent_factors() -> None:
 
 
 def test_fast_parser_prunes_after_4096_objects() -> None:
-    calculator = _calculator()
+    calculator = _calculator(4096)
     lines = [
         b"osu file format v14",
         b"[General]",
@@ -115,11 +115,17 @@ def test_fast_parser_prunes_after_4096_objects() -> None:
 
     parsed = _parse_fast_bytes(data, 4096)
     attrs = calculator.calculate_bytes(data)
+    full = _parse_fast_bytes(data, None)
+    full_attrs = _calculator().calculate_bytes(data)
 
     assert parsed.packed.truncated
     assert parsed.packed.time.shape == (4096,)
     assert attrs.n_objects() == 4096
     assert attrs.objects_pruned
+    assert full.packed.time.shape == (4097,)
+    assert not full.packed.truncated
+    assert full_attrs.n_objects() == 4097
+    assert not full_attrs.objects_pruned
     assert sum(
         array.nbytes
         for array in (
