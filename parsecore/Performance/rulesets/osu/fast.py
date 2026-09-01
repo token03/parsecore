@@ -447,6 +447,7 @@ def _parse_fast_bytes(
         data: bytes,
         max_objects: int,
         cs_override: float | tuple[float, bool] | None = None,
+        ar_override: float | tuple[float, bool] | None = None,
 ) -> FastBeatmap:
     array = _require_numpy()
     if max_objects < 1:
@@ -457,6 +458,7 @@ def _parse_fast_bytes(
     base_cs = 5.0
     base_hp = 5.0
     base_od = 5.0
+    has_ar = False
     slider_multiplier = 1.4
     slider_tick_rate = 1.0
     stack_leniency = 0.7
@@ -515,12 +517,15 @@ def _parse_fast_bytes(
                 raise ValueError("difficulty value exceeds supported limit")
             if key == b"ApproachRate":
                 base_ar = numeric_value
+                has_ar = True
             elif key == b"CircleSize":
                 base_cs = numeric_value
             elif key == b"HPDrainRate":
                 base_hp = numeric_value
             elif key == b"OverallDifficulty":
                 base_od = numeric_value
+                if not has_ar:
+                    base_ar = numeric_value
             elif key == b"SliderMultiplier":
                 slider_multiplier = numeric_value
             elif key == b"SliderTickRate":
@@ -768,6 +773,18 @@ def _parse_fast_bytes(
     stack_end_x_array[slider_indices] += summaries[slider_indices, 10]
     stack_end_y_array[slider_indices] += summaries[slider_indices, 11]
 
+    effective_ar = (
+        float(ar_override[0])
+        if isinstance(ar_override, tuple)
+        else float(ar_override) if ar_override is not None else base_ar
+    )
+    effective_ar = max(0.0, min(10.0, effective_ar))
+    if effective_ar > 5.0:
+        stack_preempt = 1200.0 + (450.0 - 1200.0) * (effective_ar - 5.0) / 5.0
+    elif effective_ar < 5.0:
+        stack_preempt = 1200.0 - (1200.0 - 1800.0) * (5.0 - effective_ar) / 5.0
+    else:
+        stack_preempt = 1200.0
     stack_height = _stack_heights(
         time_array,
         end_time_array,
@@ -776,7 +793,7 @@ def _parse_fast_bytes(
         end_x_array if version >= 6.0 else stack_end_x_array,
         end_y_array if version >= 6.0 else stack_end_y_array,
         kind_array,
-        450.0 * stack_leniency,
+        float(int(stack_preempt)) * stack_leniency,
         version,
     )
     packed = PackedOsuMap(
@@ -1656,6 +1673,209 @@ if njit is not None:
         return result
 
 
+    @_compile(cache=True, inline="always", fastmath=True)
+    def _reading_opacity(
+            object_time: float,
+            current_time: float,
+            raw_preempt: float,
+    ) -> float:
+        fade_duration = 400.0 * min(1.0, raw_preempt / 450.0)
+        if fade_duration <= 0.0:
+            return 0.0
+        return _clamp(
+            (current_time - (object_time - raw_preempt)) / fade_duration,
+            0.0,
+            1.0,
+        )
+
+
+    @_compile(cache=True, fastmath=True)
+    def _reading_constant_angle_nerf(
+            index: int,
+            time: Any,
+            adjusted_delta: Any,
+            lazy_jump: Any,
+            angle: Any,
+            has_angle: Any,
+            clock_rate: float,
+    ) -> float:
+        constant_angle_count = 0.0
+        current_time_gap = 0.0
+        loop_prev0 = index
+        loop_prev1 = -1
+        loop_prev2 = -1
+        loop_index = index - 1
+
+        while loop_index >= 1 and current_time_gap < 2000.0:
+            long_interval_factor = 1.0 - _clamp(
+                (adjusted_delta[loop_index] - 200.0) / 1800.0,
+                0.0,
+                1.0,
+            )
+            if has_angle[loop_index] and has_angle[index]:
+                angle_difference = abs(angle[index] - angle[loop_index])
+                alternating = math.pi
+                if (
+                        has_angle[loop_prev0]
+                        and loop_prev1 >= 0
+                        and has_angle[loop_prev1]
+                        and loop_prev2 >= 0
+                        and has_angle[loop_prev2]
+                ):
+                    alternating = abs(angle[loop_prev1] - angle[loop_index])
+                    alternating += abs(angle[loop_prev2] - angle[loop_prev0])
+                    weight = _clamp(
+                        (min(angle[loop_index], angle[loop_prev0])
+                         * 180.0 / math.pi - 20.0) / -15.0,
+                        0.0,
+                        1.0,
+                    )
+                    weight *= _clamp(
+                        (max(angle[loop_index], angle[loop_prev0])
+                         * 180.0 / math.pi - 60.0) / 60.0,
+                        0.0,
+                        1.0,
+                    )
+                    alternating = math.pi + (
+                        0.1 * alternating - math.pi
+                    ) * weight
+
+                stack_factor = _smootherstep(
+                    lazy_jump[loop_index], 0.0, 50.0
+                )
+                constant_angle_count += math.cos(
+                    3.0 * min(
+                        math.radians(30.0),
+                        min(angle_difference, alternating) * stack_factor,
+                    )
+                ) * long_interval_factor
+
+            current_time_gap = (
+                time[index] - time[loop_index]
+            ) / clock_rate
+            loop_prev2 = loop_prev1
+            loop_prev1 = loop_prev0
+            loop_prev0 = loop_index
+            loop_index -= 1
+
+        if constant_angle_count == 0.0:
+            return 1.0
+        return _clamp(2.0 / constant_angle_count, 0.2, 1.0)
+
+
+    @_compile(cache=True, fastmath=True)
+    def _reading_value(
+            index: int,
+            time: Any,
+            kind: Any,
+            adjusted_delta: Any,
+            lazy_jump: Any,
+            angle: Any,
+            has_angle: Any,
+            clock_rate: float,
+            raw_preempt: float,
+    ) -> float:
+        if index <= 1 or kind[index] == 2:
+            return 0.0
+
+        past_influence = 0.0
+        previous = index - 1
+        while previous >= 1:
+            raw_gap = time[index] - time[previous]
+            if raw_gap > 3000.0 * clock_rate or raw_gap > raw_preempt:
+                break
+            opacity = _reading_opacity(
+                time[index], time[previous], raw_preempt
+            )
+            opacity *= _smootherstep(lazy_jump[previous], 15.0, 150.0)
+            opacity *= _clamp(
+                2.0 - raw_gap / clock_rate / 1500.0,
+                0.0,
+                1.0,
+            )
+            past_influence += opacity
+            previous -= 1
+
+        visible_density = 0.0
+        following = index + 1
+        while following < time.shape[0]:
+            raw_gap = time[following] - time[index]
+            if raw_gap > 3000.0 * clock_rate or raw_gap > raw_preempt:
+                break
+            opacity = _reading_opacity(
+                time[following], time[index], raw_preempt
+            )
+            opacity *= _clamp(
+                2.0 - raw_gap / clock_rate / 1500.0,
+                0.0,
+                1.0,
+            )
+            visible_density += opacity
+            following += 1
+
+        velocity = max(1.0, lazy_jump[index] / adjusted_delta[index])
+        angle_nerf = _reading_constant_angle_nerf(
+            index,
+            time,
+            adjusted_delta,
+            lazy_jump,
+            angle,
+            has_angle,
+            clock_rate,
+        )
+        future = math.sqrt(visible_density)
+        if index + 1 < time.shape[0]:
+            future *= _smootherstep(lazy_jump[index + 1], 15.0, 150.0)
+        density = max(
+            (past_influence + future) ** 1.7
+            * 0.4 * angle_nerf * velocity - 2.5,
+            0.0,
+        ) ** 0.45 * 2.4
+
+        preempt = raw_preempt / clock_rate
+        short_preempt = max(500.0 - preempt, 0.0)
+        preempt_difficulty = (
+            short_preempt ** 2.5 / 140000.0 * angle_nerf * velocity
+        )
+        reading = (
+            preempt_difficulty ** 1.5 + density ** 1.5
+        ) ** (1.0 / 1.5)
+        reading *= 1.0 / (
+            1.0 - 0.8 ** (adjusted_delta[index] / 1000.0)
+        )
+        return reading
+
+
+    @_compile(cache=True, fastmath=True)
+    def _reading_difficulty(values: Any, time: Any, clock_rate: float) -> float:
+        count = values.shape[0]
+        if count <= 1:
+            return 0.0
+        reduced_count = 0
+        reduced_end = time[1] / clock_rate + 60000.0
+        for index in range(1, count):
+            if time[index] / clock_rate > reduced_end:
+                break
+            reduced_count += 1
+
+        transformed = np.zeros(count, dtype=np.float64)
+        positive_count = 0
+        for index in range(count):
+            if values[index] <= 0.0:
+                continue
+            value = values[index]
+            if positive_count < reduced_count and reduced_count > 0:
+                scale = math.log10(
+                    1.0 + 9.0 * _clamp(
+                        positive_count / reduced_count, 0.0, 1.0
+                    )
+                )
+                value *= scale
+            transformed[positive_count] = value
+            positive_count += 1
+        return _harmonic(transformed[:positive_count], 1.0)
+
+
     @_compile(cache=True, fastmath=True)
     def _peak_value(values: Any, time: Any) -> float:
         count = values.shape[0]
@@ -2516,15 +2736,19 @@ if njit is not None:
             small_bonus: float,
             overall_difficulty: float,
             hit_window_great: float,
+            raw_preempt: float,
+            include_factors: bool,
     ) -> Any:
         count = time.shape[0]
+        factor_count = count if include_factors else 0
         aim_values = np.zeros(count, dtype=np.float64)
-        aim_no_slider_values = np.zeros(count, dtype=np.float64)
-        snap_values = np.zeros(count, dtype=np.float64)
-        agility_values = np.zeros(count, dtype=np.float64)
-        flow_values = np.zeros(count, dtype=np.float64)
-        tap_values = np.zeros(count, dtype=np.float64)
+        aim_no_slider_values = np.zeros(factor_count, dtype=np.float64)
+        snap_values = np.zeros(factor_count, dtype=np.float64)
+        agility_values = np.zeros(factor_count, dtype=np.float64)
+        flow_values = np.zeros(factor_count, dtype=np.float64)
+        tap_values = np.zeros(factor_count, dtype=np.float64)
         speed_values = np.zeros(count, dtype=np.float64)
+        reading_values = np.zeros(count, dtype=np.float64)
 
         aim_current = 0.0
         aim_no_slider_current = 0.0
@@ -2577,51 +2801,52 @@ if njit is not None:
                 agility_raw,
                 True,
             )
-            slider_sensitive = (
-                kind[index] == 1
-                or (index > 0 and kind[index - 1] == 1)
-                or (index > 1 and kind[index - 2] == 1)
-            )
-            if slider_sensitive:
-                snap_raw, _, flow_raw, aim_no_slider_raw = _aim_value(
-                    index,
-                    kind,
-                    adjusted_delta,
-                    jump,
-                    lazy_jump,
-                    travel_dist,
-                    travel_time,
-                    lazy_travel_dist,
-                    angle,
-                    has_angle,
-                    normalised_vector_angle,
-                    stacked_x,
-                    stacked_y,
-                    object_radius,
-                    small_bonus,
-                    sqrt_small_bonus,
-                    agility_raw,
-                    False,
+            aim_no_slider_raw = aim_raw
+            if include_factors:
+                slider_sensitive = (
+                    kind[index] == 1
+                    or (index > 0 and kind[index - 1] == 1)
+                    or (index > 1 and kind[index - 2] == 1)
                 )
-            else:
-                aim_no_slider_raw = aim_raw
+                if slider_sensitive:
+                    snap_raw, _, flow_raw, aim_no_slider_raw = _aim_value(
+                        index,
+                        kind,
+                        adjusted_delta,
+                        jump,
+                        lazy_jump,
+                        travel_dist,
+                        travel_time,
+                        lazy_travel_dist,
+                        angle,
+                        has_angle,
+                        normalised_vector_angle,
+                        stacked_x,
+                        stacked_y,
+                        object_radius,
+                        small_bonus,
+                        sqrt_small_bonus,
+                        agility_raw,
+                        False,
+                    )
             aim_raw *= od_multiplier
-            aim_no_slider_raw *= od_multiplier
             aim_current = aim_current * aim_decay + aim_raw * aim_gain
-            aim_no_slider_current = (
-                aim_no_slider_current * aim_decay
-                + aim_no_slider_raw * aim_gain
-            )
-            snap_current = snap_current * aim_decay + snap_raw * aim_gain
-            agility_current = (
-                agility_current * aim_decay + agility_raw * aim_gain
-            )
-            flow_current = flow_current * aim_decay + flow_raw * aim_gain
             aim_values[index] = aim_current
-            aim_no_slider_values[index] = aim_no_slider_current
-            snap_values[index] = snap_current
-            agility_values[index] = agility_current
-            flow_values[index] = flow_current
+            if include_factors:
+                aim_no_slider_raw *= od_multiplier
+                aim_no_slider_current = (
+                    aim_no_slider_current * aim_decay
+                    + aim_no_slider_raw * aim_gain
+                )
+                snap_current = snap_current * aim_decay + snap_raw * aim_gain
+                agility_current = (
+                    agility_current * aim_decay + agility_raw * aim_gain
+                )
+                flow_current = flow_current * aim_decay + flow_raw * aim_gain
+                aim_no_slider_values[index] = aim_no_slider_current
+                snap_values[index] = snap_current
+                agility_values[index] = agility_current
+                flow_values[index] = flow_current
 
             speed_raw = _speed_value(
                 index,
@@ -2649,24 +2874,52 @@ if njit is not None:
                 island_counts,
                 island_occurrences,
             )
-            tap_values[index] = speed_current
+            if include_factors:
+                tap_values[index] = speed_current
             speed_values[index] = speed_current * rhythm
+
+            reading_raw = _reading_value(
+                index,
+                time,
+                kind,
+                adjusted_delta,
+                lazy_jump,
+                angle,
+                has_angle,
+                clock_rate,
+                raw_preempt,
+            )
+            reading_raw *= (
+                0.825 + max(overall_difficulty, 0.0) ** 2.2 / 1125.0
+            )
+            reading_decay = 0.8 ** (delta[index] / 1000.0)
+            if index > 0:
+                reading_values[index] = (
+                    reading_values[index - 1] * reading_decay
+                    + reading_raw * (1.0 - reading_decay) * 2.5
+                )
 
         aim_difficulty = _variable_peak_value(
             aim_values[1:], time[1:], clock_rate
         )
-        aim_no_slider_difficulty = _variable_peak_value(
-            aim_no_slider_values[1:], time[1:], clock_rate
+        aim_no_slider_difficulty = (
+            _variable_peak_value(aim_no_slider_values[1:], time[1:], clock_rate)
+            if include_factors else 0.0
         )
-        snap_difficulty = _peak_value(snap_values, time)
-        agility_difficulty = _peak_value(agility_values, time)
-        flow_difficulty = _peak_value(flow_values, time)
-        tap_difficulty = _harmonic(tap_values, 20.0)
+        snap_difficulty = _peak_value(snap_values, time) if include_factors else 0.0
+        agility_difficulty = (
+            _peak_value(agility_values, time) if include_factors else 0.0
+        )
+        flow_difficulty = _peak_value(flow_values, time) if include_factors else 0.0
+        tap_difficulty = _harmonic(tap_values, 20.0) if include_factors else 0.0
         speed_difficulty = _harmonic(speed_values, 20.0)
         rhythm_gain = (
             speed_difficulty / tap_difficulty
             if tap_difficulty > 0.0
             else 1.0
+        )
+        reading_difficulty = _reading_difficulty(
+            reading_values, time, clock_rate
         )
         return (
             aim_difficulty,
@@ -2677,6 +2930,7 @@ if njit is not None:
             flow_difficulty,
             tap_difficulty,
             rhythm_gain,
+            reading_difficulty,
         )
 
 def _calculate_from_packed(
@@ -2685,7 +2939,8 @@ def _calculate_from_packed(
         adjusted: AdjustedBeatmapAttributes,
         stack_leniency: float,
         cs: float,
-) -> tuple[float, float, float, float, float, float, float, float]:
+        include_factors: bool = False,
+) -> tuple[float, float, float, float, float, float, float, float, float]:
     _require_numpy()
     scale = (1.0 - 0.7 * (cs - 5.0) / 5.0) / 2.0 * 1.00041
     radius = 64.0 * scale
@@ -2731,6 +2986,8 @@ def _calculate_from_packed(
         preprocessed[14],
         (79.5 - hit_window_great / 2.0) / 6.0,
         hit_window_great,
+        float(int((adjusted.hit_windows.ar or 0.0) * adjusted.clock_rate)),
+        include_factors,
     )
     return (
         float(result[0]),
@@ -2741,6 +2998,7 @@ def _calculate_from_packed(
         float(result[5]),
         float(result[6]),
         float(result[7]),
+        float(result[8]),
     )
 
 
@@ -2750,6 +3008,7 @@ def _factors_from_packed(packed: PackedOsuMap, adjusted: AdjustedBeatmapAttribut
         adjusted=adjusted,
         stack_leniency=0.7,
         cs=adjusted.cs,
+        include_factors=True,
     )
     aim_rating = 0.02275 * max(result[0], 0.0) ** 0.63
     base_aim_rating = 0.02275 * max(result[1], 0.0) ** 0.63
@@ -2773,24 +3032,50 @@ def _factors_from_packed(packed: PackedOsuMap, adjusted: AdjustedBeatmapAttribut
     )
 
 
+def _stars_from_packed(
+        packed: PackedOsuMap,
+        adjusted: AdjustedBeatmapAttributes,
+) -> float:
+    result = _calculate_from_packed(
+        packed,
+        adjusted=adjusted,
+        stack_leniency=0.7,
+        cs=adjusted.cs,
+    )
+    aim = 0.02275 * max(result[0], 0.0) ** 0.63
+    speed = math.sqrt(max(result[2], 0.0)) * 0.0675
+    reading = math.sqrt(max(result[8], 0.0)) * 0.0675
+    performance = (
+        (4.0 * aim ** 3) ** 1.1
+        + (4.0 * speed ** 3) ** 1.1
+        + (4.0 * reading ** 3) ** 1.1
+    ) ** (1.0 / 1.1)
+    return (performance * 1.12) ** (1.0 / 3.0)
+
+
 def _attributes_from_packed(
         packed: PackedOsuMap,
         *,
         adjusted: AdjustedBeatmapAttributes,
         stack_leniency: float,
 ) -> OsuDifficultyAttributes:
-    aim_difficulty, aim_no_slider, speed_difficulty, *_ = (
+    result = (
         _calculate_from_packed(
             packed,
             adjusted=adjusted,
             stack_leniency=stack_leniency,
             cs=adjusted.cs,
+            include_factors=True,
         )
     )
+    aim_difficulty = result[0]
+    aim_no_slider = result[1]
+    speed_difficulty = result[2]
+    reading_difficulty = result[8]
 
     aim_rating = 0.02275 * max(aim_difficulty, 0.0) ** 0.63
     speed_rating = math.sqrt(max(speed_difficulty, 0.0)) * 0.0675
-    reading_rating = 0.0
+    reading_rating = math.sqrt(max(reading_difficulty, 0.0)) * 0.0675
     slider_factor = (
         max(aim_no_slider, 0.0) ** 0.63 / max(aim_difficulty, 1e-12) ** 0.63
         if aim_difficulty > 0.0
@@ -2928,7 +3213,7 @@ def calculate_fast_bytes(
         **_: Any,
 ) -> OsuDifficultyAttributes:
     """Parse only calculation-relevant sections and calculate packed difficulty."""
-    beatmap = _parse_fast_bytes(data, max_objects, cs_override)
+    beatmap = _parse_fast_bytes(data, max_objects, cs_override, ar_override)
     if beatmap.mode != int(GameMode.OSU):
         raise NotImplementedError("the fast calculator only supports osu!standard")
     if getattr(mods, "reflection", Reflection.NONE) != Reflection.NONE:
@@ -2965,7 +3250,7 @@ def calculate_fast_factors_bytes(
         **_: Any,
 ) -> StructuralFactors:
     """Parse and calculate independent structural factors for one map."""
-    beatmap = _parse_fast_bytes(data, max_objects, cs_override)
+    beatmap = _parse_fast_bytes(data, max_objects, cs_override, ar_override)
     if beatmap.mode != int(GameMode.OSU):
         raise NotImplementedError("the fast calculator only supports osu!standard")
     if getattr(mods, "reflection", Reflection.NONE) != Reflection.NONE:
@@ -2984,6 +3269,38 @@ def calculate_fast_factors_bytes(
         od_override=as_override(od_override),
     )
     return _factors_from_packed(beatmap.packed, adjusted)
+
+
+def calculate_fast_stars_bytes(
+        data: bytes,
+        mods: PerformanceMods,
+        *,
+        ar_override: float | tuple[float, bool] | None = None,
+        cs_override: float | tuple[float, bool] | None = None,
+        hp_override: float | tuple[float, bool] | None = None,
+        od_override: float | tuple[float, bool] | None = None,
+        max_objects: int = MAX_OBJECTS,
+) -> float:
+    """Parse a native osu! beatmap and return only its star rating."""
+    beatmap = _parse_fast_bytes(data, max_objects, cs_override, ar_override)
+    if beatmap.mode != int(GameMode.OSU):
+        raise NotImplementedError("the fast calculator only supports osu!standard")
+    if getattr(mods, "reflection", Reflection.NONE) != Reflection.NONE:
+        raise NotImplementedError("the fast calculator does not support reflection")
+
+    adjusted = AdjustedBeatmapAttributes.create(
+        base_cs=beatmap.base_cs,
+        base_ar=beatmap.base_ar,
+        base_od=beatmap.base_od,
+        base_hp=beatmap.base_hp,
+        mode=GameMode.OSU,
+        mods=mods,
+        ar_override=as_override(ar_override),
+        cs_override=as_override(cs_override),
+        hp_override=as_override(hp_override),
+        od_override=as_override(od_override),
+    )
+    return _stars_from_packed(beatmap.packed, adjusted)
 
 
 class FastDifficulty:
@@ -3062,6 +3379,18 @@ class FastDifficulty:
     def calculate_factors_bytes(self, data: bytes) -> StructuralFactors:
         mods = self._mods or PerformanceMods.from_mods(0)
         return calculate_fast_factors_bytes(
+            data,
+            mods,
+            ar_override=self._ar,
+            cs_override=self._cs,
+            hp_override=self._hp,
+            od_override=self._od,
+            max_objects=self._max_objects,
+        )
+
+    def calculate_stars_bytes(self, data: bytes) -> float:
+        mods = self._mods or PerformanceMods.from_mods(0)
+        return calculate_fast_stars_bytes(
             data,
             mods,
             ar_override=self._ar,

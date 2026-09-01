@@ -142,6 +142,49 @@ def test_fast_parser_prunes_after_4096_objects() -> None:
     ) < 300_000
 
 
+def test_fast_stars_match_reference_with_map_stats() -> None:
+    lines = [
+        b"osu file format v14",
+        b"[General]",
+        b"Mode:0",
+        b"StackLeniency:0.5",
+        b"[Difficulty]",
+        b"HPDrainRate:3",
+        b"CircleSize:5.2",
+        b"OverallDifficulty:8.4",
+        b"ApproachRate:7.3",
+        b"SliderMultiplier:1.6",
+        b"SliderTickRate:1",
+        b"[TimingPoints]",
+        b"0,400,4,1,0,100,1,0",
+        b"[HitObjects]",
+    ]
+    positions = ((64, 64), (448, 64), (64, 320), (448, 320))
+    lines.extend(
+        f"{positions[index % 4][0]},{positions[index % 4][1]},{index * 150},1,0".encode()
+        for index in range(100)
+    )
+    data = b"\n".join(lines)
+    beatmap = PreparedBeatmap.from_user_beatmap(Beatmap.from_bytes(data))
+    reference = Difficulty().mods(0).calculate(beatmap)
+
+    actual = FastDifficulty().mods(0).calculate_stars_bytes(data)
+
+    assert actual == pytest.approx(reference.stars, rel=1e-4)
+
+
+def test_fast_parser_defaults_missing_ar_to_od() -> None:
+    data = b"\n".join([
+        b"osu file format v14",
+        b"[Difficulty]",
+        b"OverallDifficulty:8.25",
+        b"[HitObjects]",
+        b"256,192,0,1,0",
+    ])
+
+    assert _parse_fast_bytes(data, 32).base_ar == 8.25
+
+
 def test_fast_parser_rejects_oversized_slider_distance() -> None:
     data = b"\n".join([
         b"osu file format v14",
