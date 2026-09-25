@@ -31,6 +31,7 @@ from enum import Enum
 from typing import Any
 
 from parsecore.Beatmap.section.enums import GameMode as BeatmapGameMode
+from parsecore.Beatmap.section.enums import SplineType
 from parsecore.Beatmap.section.hit_objects import (
     Curve,
     SliderEventType,
@@ -151,6 +152,7 @@ class JuiceStream:
     """A slider converted to a stream of fruits and droplets."""
     control_points: list[Any]
     nested_objects: list[NestedJuiceStreamObject] = field(default_factory=list)
+    tiny_count: int = 0
 
 def build_juice_stream(
         effective_x: float,
@@ -158,6 +160,8 @@ def build_juice_stream(
         slider: Slider,
         beatmap: PerformanceBeatmap,
         count: ObjectCountBuilder,
+        fast: bool = False,
+        path_cache: dict | None = None,
 ) -> JuiceStream:
     """Generate the nested fruits/droplets of a slider (juice stream).
 
@@ -181,7 +185,26 @@ def build_juice_stream(
     slider_velocity = dp.slider_velocity if dp is not None else _DEFAULT_SLIDER_VELOCITY
 
     try:
-        path = Curve(BeatmapGameMode.Catch, slider.control_points, slider.expected_dist)
+        points = slider.control_points
+        if fast and len(points) == 2 and points[0].path_type is not None and points[0].path_type.kind == SplineType.Linear:
+            path = Curve.__new__(Curve)
+            path.path = [points[0].pos, points[1].pos]
+            path.lengths = []
+            path._calculate_length(slider.expected_dist, 0.0)
+        elif path_cache is not None:
+            key = (
+                slider.expected_dist,
+                tuple((point.pos.x, point.pos.y,
+                       point.path_type.kind if point.path_type is not None else None,
+                       point.path_type.degree if point.path_type is not None else None)
+                      for point in points),
+            )
+            path = path_cache.get(key)
+            if path is None:
+                path = Curve(BeatmapGameMode.Catch, points, slider.expected_dist)
+                path_cache[key] = path
+        else:
+            path = Curve(BeatmapGameMode.Catch, points, slider.expected_dist)
     except Exception:
         path = None
     path_dist = path.dist() if path is not None else 0.0
@@ -205,6 +228,28 @@ def build_juice_stream(
     duration = span_count * path_dist / velocity
     span_duration = duration / span_count
 
+    if fast and path is not None:
+        import numpy as np
+
+        from ..osu.fast_catch import _catch_stream
+
+        positions, times, kinds, tiny_count = _catch_stream(
+            effective_x,
+            np.fromiter((point.x for point in path.path), dtype=np.float64),
+            np.asarray(path.lengths, dtype=np.float64), start_time,
+            span_duration, velocity, tick_dist, path_dist, slider.span_count,
+        )
+        nested = []
+        for pos, time, kind in zip(positions, times, kinds, strict=True):
+            if kind:
+                count.record_droplet()
+                nested.append(NestedJuiceStreamObject(pos, time, NestedKind.DROPLET))
+            else:
+                count.record_fruit()
+                nested.append(NestedJuiceStreamObject(pos, time, NestedKind.FRUIT))
+        count.record_tiny_droplets(tiny_count)
+        return JuiceStream(list(slider.control_points), nested, tiny_count)
+
     def _position_x(progress: float) -> float:
         """Return the stream x position at a given path progress."""
         if path is None:
@@ -213,6 +258,7 @@ def build_juice_stream(
         return pos.x if pos is not None else 0.0
 
     nested: list[NestedJuiceStreamObject] = []
+    tiny_count = 0
     last_event_time: float | None = None
 
     for e in generate_slider_events(
@@ -237,14 +283,16 @@ def build_juice_stream(
 
                 while t < since_last_tick:
                     tiny_droplets += 1
-                    nested.append(NestedJuiceStreamObject(
-                        pos=0.0,
-                        start_time=0.0,
-                        kind=NestedKind.TINY_DROPLET,
-                    ))
+                    if not fast:
+                        nested.append(NestedJuiceStreamObject(
+                            pos=0.0,
+                            start_time=0.0,
+                            kind=NestedKind.TINY_DROPLET,
+                        ))
                     t += time_between_tiny
 
             count.record_tiny_droplets(tiny_droplets)
+            tiny_count += tiny_droplets
 
         last_event_time = e.time
 
@@ -268,6 +316,7 @@ def build_juice_stream(
     return JuiceStream(
         control_points=list(slider.control_points),
         nested_objects=nested,
+        tiny_count=tiny_count,
     )
 
 def banana_count(start_time: float, end_time: float) -> int:

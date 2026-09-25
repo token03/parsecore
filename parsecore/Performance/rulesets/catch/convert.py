@@ -77,6 +77,8 @@ def convert_objects(
         reflection: Reflection,
         hr_offsets: bool,
         cs: float,
+        *,
+        fast: bool = False,
 ) -> list[PalpableObject]:
     """Convert a beatmap's objects into catch palpable objects.
 
@@ -94,6 +96,7 @@ def convert_objects(
 
     rng = OsuRandom(RNG_SEED)
     hr_state: list = [None, 0.0]
+    path_cache: dict = {}
 
     for h in beatmap.hit_objects:
         kind = h.kind
@@ -114,6 +117,7 @@ def convert_objects(
             effective_x = clamp(h.pos.x, 0.0, PLAYFIELD_WIDTH)
             stream = build_juice_stream(
                 effective_x, h.start_time, kind, beatmap, count,
+                fast=fast, path_cache=path_cache if fast else None,
             )
 
             last_cp_x = (
@@ -124,6 +128,9 @@ def convert_objects(
 
             for nested in stream.nested_objects:
                 if nested.kind in (NestedKind.DROPLET, NestedKind.TINY_DROPLET):
+                    rng.next_int()
+            if fast:
+                for _ in range(stream.tiny_count):
                     rng.next_int()
 
             for nested in stream.nested_objects:
@@ -144,7 +151,8 @@ def convert_objects(
             obj.x_offset = -obj.x_offset
 
     palpable_objects.sort(key=lambda o: cmp_key(o.start_time))
-    _initialize_hyper_dash(cs, palpable_objects)
+    if not fast:
+        _initialize_hyper_dash(cs, palpable_objects)
 
     return palpable_objects
 

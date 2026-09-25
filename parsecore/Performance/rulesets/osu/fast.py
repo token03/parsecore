@@ -443,6 +443,211 @@ class StructuralFactors:
     objects_pruned: bool
 
 
+def _slider_rates_py(
+        time_array: Any, kind_array: Any, timing_times: Any, timing_beats: Any,
+        difficulty_times: Any, difficulty_velocity: Any, slider_multiplier: float,
+        slider_tick_rate: float, version: float, velocity_array: Any, tick_distance_array: Any,
+) -> tuple[int, int, int, int]:
+    """Fill slider velocities/tick distances; return circle/slider/spinner counts and combo."""
+    timing_index = 0
+    difficulty_index = 0
+    n_circles = 0
+    n_sliders = 0
+    n_spinners = 0
+    max_combo = 0
+    for index in range(len(time_array)):
+        max_combo += 1
+        if kind_array[index] == 1:
+            n_sliders += 1
+            while (
+                    timing_index + 1 < len(timing_times)
+                    and timing_times[timing_index + 1] <= time_array[index]
+            ):
+                timing_index += 1
+            while (
+                    difficulty_index + 1 < len(difficulty_times)
+                    and difficulty_times[difficulty_index + 1] <= time_array[index]
+            ):
+                difficulty_index += 1
+            beat_length = (
+                timing_beats[timing_index]
+                if len(timing_times) > 0 and timing_times[timing_index] <= time_array[index]
+                else 1000.0
+            )
+            slider_velocity = (
+                difficulty_velocity[difficulty_index]
+                if len(difficulty_times) > 0
+                and difficulty_times[difficulty_index] <= time_array[index]
+                else 1.0
+            )
+            slider_velocity_as_beat_len = -100.0 / slider_velocity
+            if slider_velocity_as_beat_len < 0.0:
+                bpm_multiplier = np.float64(np.float32(-slider_velocity_as_beat_len))
+                if bpm_multiplier <= 10.0:
+                    bpm_multiplier = 10.0
+                elif bpm_multiplier >= 10000.0:
+                    bpm_multiplier = 10000.0
+                bpm_multiplier /= 100.0
+            else:
+                bpm_multiplier = 1.0
+            adjusted_beat_length = beat_length * bpm_multiplier
+            velocity = (
+                100.0 * slider_multiplier / adjusted_beat_length
+                if adjusted_beat_length > 0.0
+                else 0.0
+            )
+            tick_distance = (
+                velocity * beat_length / slider_tick_rate
+                * (1.0 / slider_velocity if version < 8.0 else 1.0)
+                if slider_velocity > 0.0 and slider_tick_rate > 0.0
+                else 0.0
+            )
+            velocity_array[index] = velocity
+            tick_distance_array[index] = tick_distance
+        elif kind_array[index] == 2:
+            n_spinners += 1
+        else:
+            n_circles += 1
+    return n_circles, n_sliders, n_spinners, max_combo
+
+
+_slider_rates = njit(cache=True)(_slider_rates_py) if njit is not None else _slider_rates_py
+
+
+def _compiled_osu_curve(path: bytes, x: float, y: float, expected: float) -> Curve | None:
+    """``Curve(Osu, convert_path_str(path, Pos(x, y)), expected or None)`` via the
+    compiled port, or ``None`` where that port cannot vouch for identical output."""
+    if njit is None:
+        return None
+    from .fast_catch_kernels import catch_curve
+    from .fast_scan import convert_path
+
+    ok, control_x, control_y, control_type = convert_path(
+        np.frombuffer(path, dtype=np.uint8), float(np.float32(x)), float(np.float32(y)),
+    )
+    if not ok:
+        return None
+    ok, path_x, path_y, lengths = catch_curve(
+        control_x, control_y, control_type, expected, expected > 0.0, True,
+    )
+    if not ok:
+        return None
+    curve = Curve.__new__(Curve)
+    points = []
+    for point_x, point_y in zip(path_x.tolist(), path_y.tolist(), strict=True):
+        point = Pos.__new__(Pos)  # coordinates are already float32-rounded
+        point.x = point_x
+        point.y = point_y
+        points.append(point)
+    curve.path = points
+    curve.lengths = lengths.tolist()
+    return curve
+
+
+class _PathSlices:
+    """Lazy ``slider_paths`` view: raw path bytes for the few slow-path sliders."""
+
+    __slots__ = ("_data", "_bounds", "_kinds")
+
+    def __init__(self, data: bytes, bounds: Any, kinds: Any) -> None:
+        self._data = data
+        self._bounds = bounds
+        self._kinds = kinds
+
+    def __getitem__(self, index: int) -> bytes | None:
+        if self._kinds[index] != 1:
+            return None
+        return self._data[self._bounds[index, 0]:self._bounds[index, 1]]
+
+
+def _scan_fast_bytes(data: bytes, max_objects: int | None) -> tuple[Any, ...] | None:
+    """Compiled equivalent of the line loop in ``_parse_fast_bytes``.
+
+    Returns ``None`` whenever the Python loop might behave differently (unusual
+    number syntax, duplicate sections, anything it raises on), in which case
+    the caller runs that loop instead.
+    """
+    if np is None or njit is None or (max_objects is not None and max_objects < 1):
+        return None
+    from .fast_scan import (
+        SECTION_DIFFICULTY,
+        SECTION_GENERAL,
+        decimal_table,
+        scan_lines,
+        scan_osu,
+        section_names,
+    )
+
+    buf = np.frombuffer(data, dtype=np.uint8)
+    lines, sections, count = scan_lines(buf, *section_names())
+    if count < 0:
+        return None
+    (
+        ok, version_a, version_b, truncated, times, xs, ys, kinds, repeats, distances,
+        deferred, objects, offsets, cx, cy, ctype, paths, tp_time, tp_beat, dp_time, dp_sv,
+    ) = scan_osu(
+        buf, lines, sections, count, -1 if max_objects is None else max_objects,
+        *decimal_table(data, buf, lines, sections, count),
+    )
+    if not ok:
+        return None
+    for index, a, b in deferred.tolist():
+        try:
+            distance = max(0.0, float(data[a:b]))
+        except ValueError:
+            distance = 0.0
+        if not math.isfinite(distance) or distance > _MAX_SLIDER_DISTANCE:
+            return None
+        distances[index] = distance
+
+    version = 14.0
+    if version_a >= 0:
+        try:
+            version = float(data[version_a:version_b])
+        except ValueError:
+            pass
+    mode = 0
+    stack_leniency = 0.7
+    difficulty = {
+        b"ApproachRate": 5.0, b"CircleSize": 5.0, b"HPDrainRate": 5.0, b"OverallDifficulty": 5.0,
+        b"SliderMultiplier": 1.4, b"SliderTickRate": 1.0,
+    }
+    has_ar = False
+    try:
+        for index in np.flatnonzero((sections[:count] == SECTION_GENERAL) | (sections[:count] == SECTION_DIFFICULTY)):
+            key, separator, raw_value = data[lines[index, 0]:lines[index, 1]].partition(b":")
+            if not separator:
+                continue
+            if sections[index] == SECTION_GENERAL:
+                if key == b"Mode":
+                    mode = int(raw_value.strip())
+                elif key == b"StackLeniency":
+                    stack_leniency = float(raw_value.strip())
+                continue
+            numeric_value = float(raw_value)
+            if not math.isfinite(numeric_value) or abs(numeric_value) > _MAX_COORDINATE:
+                return None
+            if key in difficulty:
+                difficulty[key] = numeric_value
+                if key == b"ApproachRate":
+                    has_ar = True
+                elif key == b"OverallDifficulty" and not has_ar:
+                    difficulty[b"ApproachRate"] = numeric_value
+    except ValueError:
+        return None
+
+    kinds = kinds[:objects]
+    return (
+        version, bool(truncated), times[:objects], xs[:objects], ys[:objects], kinds,
+        repeats[:objects], distances[:objects], _PathSlices(data, paths, kinds),
+        offsets[:objects + 1], cx[:offsets[objects]], cy[:offsets[objects]], ctype[:offsets[objects]],
+        tp_time.tolist(), tp_beat.tolist(), dp_time.tolist(), dp_sv.tolist(),
+        mode, stack_leniency, difficulty[b"ApproachRate"], difficulty[b"CircleSize"],
+        difficulty[b"HPDrainRate"], difficulty[b"OverallDifficulty"],
+        difficulty[b"SliderMultiplier"], difficulty[b"SliderTickRate"],
+    )
+
+
 def _parse_fast_bytes(
         data: bytes,
         max_objects: int | None,
@@ -484,8 +689,9 @@ def _parse_fast_bytes(
     flat_control_y: list[float] = []
     flat_control_type: list[int] = []
 
+    scanned = _scan_fast_bytes(data, max_objects)
     section = b""
-    for raw_line in data.splitlines():
+    for raw_line in data.splitlines() if scanned is None else ():
         line = raw_line.strip()
         if not line or line.startswith(b"//"):
             continue
@@ -617,6 +823,16 @@ def _parse_fast_bytes(
             distances.append(distance)
             control_offsets.append(len(flat_control_x))
 
+    if scanned is not None:
+        (
+            version, truncated, times, x_values, y_values, kinds, repeat_values, distances,
+            slider_paths, control_offsets, flat_control_x, flat_control_y, flat_control_type,
+            timing_times, timing_beats, difficulty_times, difficulty_velocity,
+            mode, stack_leniency, base_ar, base_cs, base_hp, base_od,
+            slider_multiplier, slider_tick_rate,
+        ) = scanned
+        end_x_values = x_values
+        end_y_values = y_values
     count = len(times)
     time_array = array.asarray(times, dtype=array.float32)
     end_time_array = time_array.copy()
@@ -648,58 +864,16 @@ def _parse_fast_bytes(
     scale = (1.0 - 0.7 * (effective_cs - 5.0) / 5.0) / 2.0 * 1.00041
     radius = 64.0 * scale
 
-    timing_index = 0
-    difficulty_index = 0
-    n_circles = 0
-    n_sliders = 0
-    n_spinners = 0
-    max_combo = 0
     n_large_ticks = 0
-    for index in range(count):
-        max_combo += 1
-        if kind_array[index] == 1:
-            n_sliders += 1
-            while (
-                    timing_index + 1 < len(timing_times)
-                    and timing_times[timing_index + 1] <= time_array[index]
-            ):
-                timing_index += 1
-            while (
-                    difficulty_index + 1 < len(difficulty_times)
-                    and difficulty_times[difficulty_index + 1] <= time_array[index]
-            ):
-                difficulty_index += 1
-            beat_length = (
-                timing_beats[timing_index]
-                if timing_times and timing_times[timing_index] <= time_array[index]
-                else 1000.0
-            )
-            slider_velocity = (
-                difficulty_velocity[difficulty_index]
-                if difficulty_times
-                and difficulty_times[difficulty_index] <= time_array[index]
-                else 1.0
-            )
-            adjusted_beat_length = get_precision_adjusted_beat_length(
-                slider_velocity, beat_length
-            )
-            velocity = (
-                100.0 * slider_multiplier / adjusted_beat_length
-                if adjusted_beat_length > 0.0
-                else 0.0
-            )
-            tick_distance = (
-                velocity * beat_length / slider_tick_rate
-                * (1.0 / slider_velocity if version < 8.0 else 1.0)
-                if slider_velocity > 0.0 and slider_tick_rate > 0.0
-                else 0.0
-            )
-            velocity_array[index] = velocity
-            tick_distance_array[index] = tick_distance
-        elif kind_array[index] == 2:
-            n_spinners += 1
-        else:
-            n_circles += 1
+    n_circles, n_sliders, n_spinners, max_combo = _slider_rates(
+        time_array, kind_array,
+        array.asarray(timing_times, dtype=array.float64),
+        array.asarray(timing_beats, dtype=array.float64),
+        array.asarray(difficulty_times, dtype=array.float64),
+        array.asarray(difficulty_velocity, dtype=array.float64),
+        slider_multiplier, slider_tick_rate, version,
+        velocity_array, tick_distance_array,
+    )
 
     summaries, slow = _flat_slider_summaries(
         time_array,
@@ -726,16 +900,21 @@ def _parse_fast_bytes(
         if status == 0:
             continue
         try:
-            points = convert_path_str(
-                (slider_paths[index] or b"").decode("ascii"),
-                Pos(float(x_array[index]), float(y_array[index])),
+            curve = _compiled_osu_curve(
+                slider_paths[index] or b"", float(x_array[index]), float(y_array[index]),
+                float(expected_distance_array[index]),
             )
-            curve = Curve(
-                BeatmapGameMode.Osu,
-                points,
-                float(expected_distance_array[index])
-                if expected_distance_array[index] > 0.0 else None,
-            )
+            if curve is None:
+                points = convert_path_str(
+                    (slider_paths[index] or b"").decode("ascii"),
+                    Pos(float(x_array[index]), float(y_array[index])),
+                )
+                curve = Curve(
+                    BeatmapGameMode.Osu,
+                    points,
+                    float(expected_distance_array[index])
+                    if expected_distance_array[index] > 0.0 else None,
+                )
             summaries[index, :10] = _slider_summary(
                 curve,
                 start_time=float(time_array[index]),
@@ -3118,6 +3297,115 @@ def _attributes_from_packed(
     return attrs
 
 
+def _calculate_native(
+        pm: PerformanceBeatmap,
+        mods: PerformanceMods,
+        *,
+        ar_override: float | tuple[float, bool] | None,
+        cs_override: float | tuple[float, bool] | None,
+        hp_override: float | tuple[float, bool] | None,
+        od_override: float | tuple[float, bool] | None,
+        max_objects: int | None,
+) -> Any:
+    from copy import copy
+
+    from ...api import _import_difficulty
+
+    if max_objects is not None:
+        if max_objects < 1:
+            raise ValueError("max_objects must be positive")
+        if len(pm.hit_objects) > max_objects:
+            pm = copy(pm)
+            pm.hit_objects = pm.hit_objects[:max_objects]
+            pm.effect_points = pm.effect_points.copy()
+    if pm.mode == GameMode.MANIA and njit is not None:
+        from .fast_mania import calculate_mania
+
+        return calculate_mania(
+            pm, mods, ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+        )
+    if pm.mode == GameMode.CATCH and njit is not None:
+        from .fast_catch import calculate_catch
+
+        return calculate_catch(
+            pm, mods, ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+        )
+    if pm.mode == GameMode.TAIKO and njit is not None:
+        from .fast_taiko import calculate_taiko
+
+        return calculate_taiko(
+            pm, mods, ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+        )
+    return _import_difficulty(pm.mode)(
+        pm,
+        mods,
+        ar_override=ar_override,
+        cs_override=cs_override,
+        hp_override=hp_override,
+        od_override=od_override,
+    )
+
+
+def _calculate_native_bytes(
+        data: bytes,
+        mode: GameMode,
+        mods: PerformanceMods,
+        *,
+        ar_override: float | tuple[float, bool] | None,
+        cs_override: float | tuple[float, bool] | None,
+        hp_override: float | tuple[float, bool] | None,
+        od_override: float | tuple[float, bool] | None,
+        max_objects: int | None,
+) -> Any:
+    from .fast_native import prepare_native_bytes
+
+    if mode == GameMode.TAIKO and njit is not None:
+        from .fast_taiko import calculate_taiko, calculate_taiko_bytes
+
+        result = calculate_taiko_bytes(
+            data, mods, ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+            max_objects=max_objects,
+        )
+        if result is not None:
+            return result
+        objects: list[Any] = []
+        pm = prepare_native_bytes(data, max_objects, mode, taiko_objects=objects)
+        return calculate_taiko(
+            pm, mods, ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override, objects=objects,
+        )
+    if mode == GameMode.CATCH and njit is not None:
+        from .fast_catch import calculate_catch_bytes
+
+        result = calculate_catch_bytes(
+            data, mods, ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+            max_objects=max_objects,
+        )
+        if result is not None:
+            return result
+    if mode == GameMode.MANIA and njit is not None:
+        from .fast_mania import calculate_mania_bytes
+
+        result = calculate_mania_bytes(
+            data, mods, ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+            max_objects=max_objects,
+        )
+        if result is not None:
+            return result
+    return _calculate_native(
+        prepare_native_bytes(data, max_objects, mode), mods,
+        ar_override=ar_override, cs_override=cs_override,
+        hp_override=hp_override, od_override=od_override,
+        max_objects=None,
+    )
+
+
 def calculate_fast(
         pm: PerformanceBeatmap,
         mods: PerformanceMods,
@@ -3129,10 +3417,14 @@ def calculate_fast(
         od_override: float | tuple[float, bool] | None = None,
         max_objects: int | None = MAX_OBJECTS,
         **_: Any,
-) -> OsuDifficultyAttributes:
-    """Calculate approximate osu! difficulty with packed arrays and Numba."""
+) -> Any:
+    """Calculate packed osu!standard difficulty or native-mode difficulty."""
     if pm.mode != GameMode.OSU:
-        raise NotImplementedError("the fast calculator only supports osu!standard")
+        return _calculate_native(
+            pm, mods, ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+            max_objects=max_objects,
+        )
     if getattr(mods, "reflection", Reflection.NONE) != Reflection.NONE:
         raise NotImplementedError("the fast calculator does not support reflection")
 
@@ -3172,10 +3464,14 @@ def calculate_fast_factors(
         od_override: float | tuple[float, bool] | None = None,
         max_objects: int | None = MAX_OBJECTS,
         **_: Any,
-) -> StructuralFactors:
-    """Calculate the five independent structural factors for one prepared map."""
+) -> Any:
+    """Return structural factors for standard or native difficulty attributes otherwise."""
     if pm.mode != GameMode.OSU:
-        raise NotImplementedError("the fast calculator only supports osu!standard")
+        return _calculate_native(
+            pm, mods, ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+            max_objects=max_objects,
+        )
     if getattr(mods, "reflection", Reflection.NONE) != Reflection.NONE:
         raise NotImplementedError("the fast calculator does not support reflection")
 
@@ -3211,8 +3507,18 @@ def calculate_fast_bytes(
         od_override: float | tuple[float, bool] | None = None,
         max_objects: int | None = MAX_OBJECTS,
         **_: Any,
-) -> OsuDifficultyAttributes:
+) -> Any:
     """Parse only calculation-relevant sections and calculate packed difficulty."""
+    from .fast_native import native_mode
+
+    mode = native_mode(data)
+    if mode != GameMode.OSU:
+        return _calculate_native_bytes(
+            data, mode, mods,
+            ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+            max_objects=max_objects,
+        )
     beatmap = _parse_fast_bytes(data, max_objects, cs_override, ar_override)
     if beatmap.mode != int(GameMode.OSU):
         raise NotImplementedError("the fast calculator only supports osu!standard")
@@ -3248,8 +3554,18 @@ def calculate_fast_factors_bytes(
         od_override: float | tuple[float, bool] | None = None,
         max_objects: int | None = MAX_OBJECTS,
         **_: Any,
-) -> StructuralFactors:
-    """Parse and calculate independent structural factors for one map."""
+) -> Any:
+    """Return structural factors for standard or native difficulty attributes otherwise."""
+    from .fast_native import native_mode
+
+    mode = native_mode(data)
+    if mode != GameMode.OSU:
+        return _calculate_native_bytes(
+            data, mode, mods,
+            ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+            max_objects=max_objects,
+        )
     beatmap = _parse_fast_bytes(data, max_objects, cs_override, ar_override)
     if beatmap.mode != int(GameMode.OSU):
         raise NotImplementedError("the fast calculator only supports osu!standard")
@@ -3282,6 +3598,16 @@ def calculate_fast_stars_bytes(
         max_objects: int | None = MAX_OBJECTS,
 ) -> float:
     """Parse a native osu! beatmap and return only its star rating."""
+    from .fast_native import native_mode
+
+    mode = native_mode(data)
+    if mode != GameMode.OSU:
+        return float(_calculate_native_bytes(
+            data, mode, mods,
+            ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+            max_objects=max_objects,
+        ).stars)
     beatmap = _parse_fast_bytes(data, max_objects, cs_override, ar_override)
     if beatmap.mode != int(GameMode.OSU):
         raise NotImplementedError("the fast calculator only supports osu!standard")
@@ -3304,7 +3630,7 @@ def calculate_fast_stars_bytes(
 
 
 class FastDifficulty:
-    """Small fixed-settings builder for the packed calculator."""
+    """Fixed-settings difficulty builder for native osu!, taiko, catch and mania."""
 
     __slots__ = ("_mods", "_ar", "_cs", "_hp", "_od", "_max_objects")
 
@@ -3338,7 +3664,7 @@ class FastDifficulty:
         self._od = (float(value), bool(fixed))
         return self
 
-    def calculate(self, beatmap: PerformanceBeatmap) -> OsuDifficultyAttributes:
+    def calculate(self, beatmap: PerformanceBeatmap) -> Any:
         mods = self._mods or PerformanceMods.from_mods(0)
         pm = getattr(beatmap, "inner", beatmap)
         return calculate_fast(
@@ -3351,7 +3677,7 @@ class FastDifficulty:
             max_objects=self._max_objects,
         )
 
-    def calculate_bytes(self, data: bytes) -> OsuDifficultyAttributes:
+    def calculate_bytes(self, data: bytes) -> Any:
         mods = self._mods or PerformanceMods.from_mods(0)
         return calculate_fast_bytes(
             data,
@@ -3363,7 +3689,7 @@ class FastDifficulty:
             max_objects=self._max_objects,
         )
 
-    def calculate_factors(self, beatmap: PerformanceBeatmap) -> StructuralFactors:
+    def calculate_factors(self, beatmap: PerformanceBeatmap) -> Any:
         mods = self._mods or PerformanceMods.from_mods(0)
         pm = getattr(beatmap, "inner", beatmap)
         return calculate_fast_factors(
@@ -3376,7 +3702,7 @@ class FastDifficulty:
             max_objects=self._max_objects,
         )
 
-    def calculate_factors_bytes(self, data: bytes) -> StructuralFactors:
+    def calculate_factors_bytes(self, data: bytes) -> Any:
         mods = self._mods or PerformanceMods.from_mods(0)
         return calculate_fast_factors_bytes(
             data,

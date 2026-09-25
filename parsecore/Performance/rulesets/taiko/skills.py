@@ -339,7 +339,9 @@ def create_taiko_difficulty_objects(
         pm: PerformanceBeatmap,
         taiko_objects: list[TaikoObject],
         clock_rate: float,
-        global_slider_velocity: float,
+    global_slider_velocity: float,
+    *,
+    fast_points: bool = False,
 ) -> TaikoDifficultyObjects:
     """Build the difficulty objects for a list of taiko objects.
 
@@ -356,6 +358,10 @@ def create_taiko_difficulty_objects(
 
     last = taiko_objects[1]
     prev_delta_time: float | None = None
+    timing_idx = -1
+    effect_idx = -1
+    timing_points = pm.timing_points
+    effect_points = pm.effect_points
     for i, curr in enumerate(taiko_objects[2:]):
         delta_time = (curr.start_time - last.start_time) / clock_rate
 
@@ -372,10 +378,20 @@ def create_taiko_difficulty_objects(
         start_time = curr.start_time / clock_rate
         normalized_start_time = start_time * clock_rate
 
-        tp = timing_point_at(pm.timing_points, normalized_start_time)
+        if fast_points:
+            while timing_idx + 1 < len(timing_points) and timing_points[timing_idx + 1].time <= normalized_start_time:
+                timing_idx += 1
+            tp = timing_points[max(timing_idx, 0)] if timing_points else None
+        else:
+            tp = timing_point_at(timing_points, normalized_start_time)
         curr_bpm = tp.bpm() if tp is not None else 60.0
 
-        ep = effect_point_at(pm.effect_points, normalized_start_time)
+        if fast_points:
+            while effect_idx + 1 < len(effect_points) and effect_points[effect_idx + 1].time <= normalized_start_time:
+                effect_idx += 1
+            ep = effect_points[effect_idx] if effect_idx >= 0 else None
+        else:
+            ep = effect_point_at(effect_points, normalized_start_time)
         scroll_speed = (
             ep.scroll_speed if (ep is not None and hasattr(ep, "scroll_speed"))
             else 1.0
