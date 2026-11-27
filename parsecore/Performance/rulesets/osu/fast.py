@@ -443,6 +443,25 @@ class StructuralFactors:
     objects_pruned: bool
 
 
+@dataclass(frozen=True, slots=True)
+class ObjectStrains:
+    """Per-object structural strain curves and summary factors for one osu!standard map."""
+
+    time: Any
+    x: Any
+    y: Any
+    aim: Any
+    aim_no_slider: Any
+    snap: Any
+    agility: Any
+    flow: Any
+    tap: Any
+    speed: Any
+    rhythm: Any
+    reading: Any
+    factors: StructuralFactors
+
+
 def _slider_rates_py(
         time_array: Any, kind_array: Any, timing_times: Any, timing_beats: Any,
         difficulty_times: Any, difficulty_velocity: Any, slider_multiplier: float,
@@ -2893,7 +2912,7 @@ if njit is not None:
 
 
     @_compile(cache=True, fastmath=True)
-    def _calculate_kernel(
+    def _evaluate_strains_kernel(
             time: Any,
             kind: Any,
             delta: Any,
@@ -2926,6 +2945,7 @@ if njit is not None:
         agility_values = np.zeros(factor_count, dtype=np.float64)
         flow_values = np.zeros(factor_count, dtype=np.float64)
         tap_values = np.zeros(factor_count, dtype=np.float64)
+        rhythm_values = np.zeros(factor_count, dtype=np.float64)
         speed_values = np.zeros(count, dtype=np.float64)
         reading_values = np.zeros(count, dtype=np.float64)
 
@@ -3055,6 +3075,7 @@ if njit is not None:
             )
             if include_factors:
                 tap_values[index] = speed_current
+                rhythm_values[index] = rhythm
             speed_values[index] = speed_current * rhythm
 
             reading_raw = _reading_value(
@@ -3078,6 +3099,32 @@ if njit is not None:
                     + reading_raw * (1.0 - reading_decay) * 2.5
                 )
 
+        return (
+            aim_values,
+            aim_no_slider_values,
+            snap_values,
+            agility_values,
+            flow_values,
+            tap_values,
+            speed_values,
+            rhythm_values,
+            reading_values,
+        )
+
+    @_compile(cache=True, fastmath=True)
+    def _aggregate_strains_kernel(
+            time: Any,
+            clock_rate: float,
+            aim_values: Any,
+            aim_no_slider_values: Any,
+            snap_values: Any,
+            agility_values: Any,
+            flow_values: Any,
+            tap_values: Any,
+            speed_values: Any,
+            reading_values: Any,
+            include_factors: bool,
+    ) -> Any:
         aim_difficulty = _variable_peak_value(
             aim_values[1:], time[1:], clock_rate
         )
@@ -3110,6 +3157,81 @@ if njit is not None:
             tap_difficulty,
             rhythm_gain,
             reading_difficulty,
+        )
+
+    @_compile(cache=True, fastmath=True)
+    def _calculate_kernel(
+            time: Any,
+            kind: Any,
+            delta: Any,
+            adjusted_delta: Any,
+            jump: Any,
+            lazy_jump: Any,
+            min_jump_time: Any,
+            travel_dist: Any,
+            travel_time: Any,
+            lazy_travel_dist: Any,
+            last_object_end_delta_time: Any,
+            angle: Any,
+            has_angle: Any,
+            normalised_vector_angle: Any,
+            stacked_x: Any,
+            stacked_y: Any,
+            object_radius: float,
+            clock_rate: float,
+            small_bonus: float,
+            overall_difficulty: float,
+            hit_window_great: float,
+            raw_preempt: float,
+            include_factors: bool,
+    ) -> Any:
+        (
+            aim_values,
+            aim_no_slider_values,
+            snap_values,
+            agility_values,
+            flow_values,
+            tap_values,
+            speed_values,
+            _,
+            reading_values,
+        ) = _evaluate_strains_kernel(
+            time,
+            kind,
+            delta,
+            adjusted_delta,
+            jump,
+            lazy_jump,
+            min_jump_time,
+            travel_dist,
+            travel_time,
+            lazy_travel_dist,
+            last_object_end_delta_time,
+            angle,
+            has_angle,
+            normalised_vector_angle,
+            stacked_x,
+            stacked_y,
+            object_radius,
+            clock_rate,
+            small_bonus,
+            overall_difficulty,
+            hit_window_great,
+            raw_preempt,
+            include_factors,
+        )
+        return _aggregate_strains_kernel(
+            time,
+            clock_rate,
+            aim_values,
+            aim_no_slider_values,
+            snap_values,
+            agility_values,
+            flow_values,
+            tap_values,
+            speed_values,
+            reading_values,
+            include_factors,
         )
 
 def _calculate_from_packed(
@@ -3181,14 +3303,10 @@ def _calculate_from_packed(
     )
 
 
-def _factors_from_packed(packed: PackedOsuMap, adjusted: AdjustedBeatmapAttributes) -> StructuralFactors:
-    result = _calculate_from_packed(
-        packed,
-        adjusted=adjusted,
-        stack_leniency=0.7,
-        cs=adjusted.cs,
-        include_factors=True,
-    )
+def _factors_from_result(
+        result: tuple[float, float, float, float, float, float, float, float, float],
+        packed: PackedOsuMap,
+) -> StructuralFactors:
     aim_rating = 0.02275 * max(result[0], 0.0) ** 0.63
     base_aim_rating = 0.02275 * max(result[1], 0.0) ** 0.63
     speed_rating = math.sqrt(max(result[2], 0.0)) * 0.0675
@@ -3208,6 +3326,111 @@ def _factors_from_packed(packed: PackedOsuMap, adjusted: AdjustedBeatmapAttribut
         rhythm=result[7],
         object_count=int(packed.time.shape[0]),
         objects_pruned=packed.truncated,
+    )
+
+
+def _factors_from_packed(packed: PackedOsuMap, adjusted: AdjustedBeatmapAttributes) -> StructuralFactors:
+    result = _calculate_from_packed(
+        packed,
+        adjusted=adjusted,
+        stack_leniency=0.7,
+        cs=adjusted.cs,
+        include_factors=True,
+    )
+    return _factors_from_result(result, packed)
+
+
+def _object_strains_from_packed(
+        packed: PackedOsuMap,
+        adjusted: AdjustedBeatmapAttributes,
+) -> ObjectStrains:
+    _require_numpy()
+    scale = (1.0 - 0.7 * (adjusted.cs - 5.0) / 5.0) / 2.0 * 1.00041
+    radius = 64.0 * scale
+    great_half = float(adjusted.hit_windows.od_great or 20.0)
+    hit_window_great = 2.0 * great_half
+    preprocessed = _preprocess(
+        packed.time,
+        packed.end_time,
+        packed.x,
+        packed.y,
+        packed.lazy_end_x,
+        packed.lazy_end_y,
+        packed.last_nested_x,
+        packed.last_nested_y,
+        packed.kind,
+        packed.repeats,
+        packed.slider_dist,
+        packed.slider_duration,
+        packed.stack_height,
+        adjusted.clock_rate,
+        radius,
+        scale,
+    )
+    (
+        aim_values,
+        aim_no_slider_values,
+        snap_values,
+        agility_values,
+        flow_values,
+        tap_values,
+        speed_values,
+        rhythm_values,
+        reading_values,
+    ) = _evaluate_strains_kernel(
+        packed.time,
+        packed.kind,
+        preprocessed[0],
+        preprocessed[1],
+        preprocessed[2],
+        preprocessed[3],
+        preprocessed[4],
+        preprocessed[5],
+        preprocessed[6],
+        preprocessed[7],
+        preprocessed[8],
+        preprocessed[9],
+        preprocessed[10],
+        preprocessed[11],
+        preprocessed[12],
+        preprocessed[13],
+        radius,
+        adjusted.clock_rate,
+        preprocessed[14],
+        (79.5 - hit_window_great / 2.0) / 6.0,
+        hit_window_great,
+        float(int((adjusted.hit_windows.ar or 0.0) * adjusted.clock_rate)),
+        True,
+    )
+    agg = _aggregate_strains_kernel(
+        packed.time,
+        adjusted.clock_rate,
+        aim_values,
+        aim_no_slider_values,
+        snap_values,
+        agility_values,
+        flow_values,
+        tap_values,
+        speed_values,
+        reading_values,
+        True,
+    )
+    result = tuple(float(v) for v in agg)
+    factors = _factors_from_result(result, packed)  # type: ignore[arg-type]
+    return ObjectStrains(
+        time=packed.time,
+        x=packed.x,
+        y=packed.y,
+        aim=aim_values,
+        aim_no_slider=aim_no_slider_values,
+        snap=snap_values,
+        agility=agility_values,
+        flow=flow_values,
+        tap=tap_values,
+        speed=speed_values,
+        rhythm=rhythm_values,
+        reading=reading_values,
+        factors=factors,
     )
 
 
@@ -3587,6 +3810,83 @@ def calculate_fast_factors_bytes(
     return _factors_from_packed(beatmap.packed, adjusted)
 
 
+def calculate_fast_object_strains(
+        pm: PerformanceBeatmap,
+        mods: PerformanceMods,
+        *,
+        ar_override: float | tuple[float, bool] | None = None,
+        cs_override: float | tuple[float, bool] | None = None,
+        hp_override: float | tuple[float, bool] | None = None,
+        od_override: float | tuple[float, bool] | None = None,
+        max_objects: int | None = MAX_OBJECTS,
+        **_: Any,
+) -> ObjectStrains:
+    """Return per-object structural strain curves for osu!standard."""
+    if pm.mode != GameMode.OSU:
+        raise NotImplementedError("per-object strains currently only support osu!standard")
+    if getattr(mods, "reflection", Reflection.NONE) != Reflection.NONE:
+        raise NotImplementedError("the fast calculator does not support reflection")
+
+    adjusted = AdjustedBeatmapAttributes.create(
+        base_cs=pm.base_cs,
+        base_ar=pm.base_ar,
+        base_od=pm.base_od,
+        base_hp=pm.base_hp,
+        mode=GameMode.OSU,
+        mods=mods,
+        ar_override=as_override(ar_override),
+        cs_override=as_override(cs_override),
+        hp_override=as_override(hp_override),
+        od_override=as_override(od_override),
+    )
+    packed = _pack_map(
+        pm,
+        max_objects=max_objects,
+        radius=64.0 * (1.0 - 0.7 * (adjusted.cs - 5.0) / 5.0) / 2.0 * 1.00041,
+        stack_threshold=float(int((adjusted.hit_windows.ar or 0.0) * adjusted.clock_rate))
+        * float(getattr(pm, "stack_leniency", 0.7)),
+    )
+    return _object_strains_from_packed(packed, adjusted)
+
+
+def calculate_fast_object_strains_bytes(
+        data: bytes,
+        mods: PerformanceMods,
+        *,
+        ar_override: float | tuple[float, bool] | None = None,
+        cs_override: float | tuple[float, bool] | None = None,
+        hp_override: float | tuple[float, bool] | None = None,
+        od_override: float | tuple[float, bool] | None = None,
+        max_objects: int | None = MAX_OBJECTS,
+        **_: Any,
+) -> ObjectStrains:
+    """Parse an osu!standard beatmap and return per-object structural strain curves."""
+    from .fast_native import native_mode
+
+    mode = native_mode(data)
+    if mode != GameMode.OSU:
+        raise NotImplementedError("per-object strains currently only support osu!standard")
+    beatmap = _parse_fast_bytes(data, max_objects, cs_override, ar_override)
+    if beatmap.mode != int(GameMode.OSU):
+        raise NotImplementedError("the fast calculator only supports osu!standard")
+    if getattr(mods, "reflection", Reflection.NONE) != Reflection.NONE:
+        raise NotImplementedError("the fast calculator does not support reflection")
+
+    adjusted = AdjustedBeatmapAttributes.create(
+        base_cs=beatmap.base_cs,
+        base_ar=beatmap.base_ar,
+        base_od=beatmap.base_od,
+        base_hp=beatmap.base_hp,
+        mode=GameMode.OSU,
+        mods=mods,
+        ar_override=as_override(ar_override),
+        cs_override=as_override(cs_override),
+        hp_override=as_override(hp_override),
+        od_override=as_override(od_override),
+    )
+    return _object_strains_from_packed(beatmap.packed, adjusted)
+
+
 def calculate_fast_stars_bytes(
         data: bytes,
         mods: PerformanceMods,
@@ -3705,6 +4005,31 @@ class FastDifficulty:
     def calculate_factors_bytes(self, data: bytes) -> Any:
         mods = self._mods or PerformanceMods.from_mods(0)
         return calculate_fast_factors_bytes(
+            data,
+            mods,
+            ar_override=self._ar,
+            cs_override=self._cs,
+            hp_override=self._hp,
+            od_override=self._od,
+            max_objects=self._max_objects,
+        )
+
+    def calculate_object_strains(self, beatmap: PerformanceBeatmap) -> ObjectStrains:
+        mods = self._mods or PerformanceMods.from_mods(0)
+        pm = getattr(beatmap, "inner", beatmap)
+        return calculate_fast_object_strains(
+            pm,
+            mods,
+            ar_override=self._ar,
+            cs_override=self._cs,
+            hp_override=self._hp,
+            od_override=self._od,
+            max_objects=self._max_objects,
+        )
+
+    def calculate_object_strains_bytes(self, data: bytes) -> ObjectStrains:
+        mods = self._mods or PerformanceMods.from_mods(0)
+        return calculate_fast_object_strains_bytes(
             data,
             mods,
             ar_override=self._ar,
