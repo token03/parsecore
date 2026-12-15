@@ -3810,6 +3810,100 @@ def calculate_fast_factors_bytes(
     return _factors_from_packed(beatmap.packed, adjusted)
 
 
+def _calculate_native_object_strains(
+        pm: PerformanceBeatmap,
+        mods: PerformanceMods,
+        *,
+        ar_override: float | tuple[float, bool] | None,
+        cs_override: float | tuple[float, bool] | None,
+        hp_override: float | tuple[float, bool] | None,
+        od_override: float | tuple[float, bool] | None,
+        taiko_objects: list[Any] | None = None,
+) -> Any:
+    if pm.mode == GameMode.TAIKO:
+        from .fast_taiko import calculate_taiko_object_strains
+
+        return calculate_taiko_object_strains(
+            pm, mods,
+            ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+            objects=taiko_objects,
+        )
+    if pm.mode == GameMode.CATCH:
+        from .fast_catch import calculate_catch_object_strains
+
+        return calculate_catch_object_strains(
+            pm, mods,
+            ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+        )
+    if pm.mode == GameMode.MANIA:
+        from .fast_mania import calculate_mania_object_strains
+
+        return calculate_mania_object_strains(
+            pm, mods,
+            ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+        )
+    raise NotImplementedError(f"unsupported mode: {pm.mode}")
+
+
+def _calculate_native_object_strains_bytes(
+        data: bytes,
+        mode: GameMode,
+        mods: PerformanceMods,
+        *,
+        ar_override: float | tuple[float, bool] | None,
+        cs_override: float | tuple[float, bool] | None,
+        hp_override: float | tuple[float, bool] | None,
+        od_override: float | tuple[float, bool] | None,
+        max_objects: int | None,
+) -> Any:
+    if mode == GameMode.MANIA:
+        from .fast_mania import calculate_mania_object_strains_bytes
+
+        result = calculate_mania_object_strains_bytes(
+            data, mods,
+            ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+            max_objects=max_objects,
+        )
+        if result is not None:
+            return result
+    elif mode == GameMode.TAIKO:
+        from .fast_taiko import calculate_taiko_object_strains_bytes
+
+        result = calculate_taiko_object_strains_bytes(
+            data, mods,
+            ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+            max_objects=max_objects,
+        )
+        if result is not None:
+            return result
+    elif mode == GameMode.CATCH:
+        from .fast_catch import calculate_catch_object_strains_bytes
+
+        result = calculate_catch_object_strains_bytes(
+            data, mods,
+            ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+            max_objects=max_objects,
+        )
+        if result is not None:
+            return result
+    from .fast_native import prepare_native_bytes
+
+    taiko_objects: list[Any] | None = [] if mode == GameMode.TAIKO else None
+    pm = prepare_native_bytes(data, max_objects, mode=mode, taiko_objects=taiko_objects)
+    return _calculate_native_object_strains(
+        pm, mods,
+        ar_override=ar_override, cs_override=cs_override,
+        hp_override=hp_override, od_override=od_override,
+        taiko_objects=taiko_objects,
+    )
+
+
 def calculate_fast_object_strains(
         pm: PerformanceBeatmap,
         mods: PerformanceMods,
@@ -3820,10 +3914,14 @@ def calculate_fast_object_strains(
         od_override: float | tuple[float, bool] | None = None,
         max_objects: int | None = MAX_OBJECTS,
         **_: Any,
-) -> ObjectStrains:
-    """Return per-object structural strain curves for osu!standard."""
+) -> Any:
+    """Return per-object structural strain curves for osu!, taiko, catch, or mania."""
     if pm.mode != GameMode.OSU:
-        raise NotImplementedError("per-object strains currently only support osu!standard")
+        return _calculate_native_object_strains(
+            pm, mods,
+            ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+        )
     if getattr(mods, "reflection", Reflection.NONE) != Reflection.NONE:
         raise NotImplementedError("the fast calculator does not support reflection")
 
@@ -3859,13 +3957,18 @@ def calculate_fast_object_strains_bytes(
         od_override: float | tuple[float, bool] | None = None,
         max_objects: int | None = MAX_OBJECTS,
         **_: Any,
-) -> ObjectStrains:
-    """Parse an osu!standard beatmap and return per-object structural strain curves."""
+) -> Any:
+    """Parse a native beatmap and return per-object structural strain curves."""
     from .fast_native import native_mode
 
     mode = native_mode(data)
     if mode != GameMode.OSU:
-        raise NotImplementedError("per-object strains currently only support osu!standard")
+        return _calculate_native_object_strains_bytes(
+            data, mode, mods,
+            ar_override=ar_override, cs_override=cs_override,
+            hp_override=hp_override, od_override=od_override,
+            max_objects=max_objects,
+        )
     beatmap = _parse_fast_bytes(data, max_objects, cs_override, ar_override)
     if beatmap.mode != int(GameMode.OSU):
         raise NotImplementedError("the fast calculator only supports osu!standard")
@@ -4014,7 +4117,7 @@ class FastDifficulty:
             max_objects=self._max_objects,
         )
 
-    def calculate_object_strains(self, beatmap: PerformanceBeatmap) -> ObjectStrains:
+    def calculate_object_strains(self, beatmap: PerformanceBeatmap) -> Any:
         mods = self._mods or PerformanceMods.from_mods(0)
         pm = getattr(beatmap, "inner", beatmap)
         return calculate_fast_object_strains(
@@ -4027,7 +4130,7 @@ class FastDifficulty:
             max_objects=self._max_objects,
         )
 
-    def calculate_object_strains_bytes(self, data: bytes) -> ObjectStrains:
+    def calculate_object_strains_bytes(self, data: bytes) -> Any:
         mods = self._mods or PerformanceMods.from_mods(0)
         return calculate_fast_object_strains_bytes(
             data,

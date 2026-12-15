@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 from typing import Any
 
@@ -94,7 +95,18 @@ if njit is not None:
         return values, peak_array
 
 
-def _taiko_attributes(
+@dataclass(frozen=True, slots=True)
+class TaikoObjectStrains:
+    time: Any
+    rhythm: Any
+    reading: Any
+    color: Any
+    stamina: Any
+    mono_stamina: Any
+    attributes: TaikoDifficultyAttributes
+
+
+def _taiko_compute(
         base: tuple[float, float, float, float],
         slider_multiplier: float,
         is_convert: bool,
@@ -106,7 +118,7 @@ def _taiko_attributes(
         tp_beat: Any,
         ep_time: Any,
         ep_scroll: Any,
-) -> TaikoDifficultyAttributes:
+) -> tuple[TaikoDifficultyAttributes, Any]:
     base_cs, base_ar, base_od, base_hp = base
     ar_override, cs_override, hp_override, od_override = overrides
     adjusted = AdjustedBeatmapAttributes.create(
@@ -135,7 +147,7 @@ def _taiko_attributes(
         rhythm_value, reading_value, color_value, stamina_value, mono_stamina_factor,
         mechanical_difficulty, consistency_factor, stars,
     ) = taiko_evaluate(values, peaks, is_convert, mods.rx, POW_EXPONENTS)
-    return TaikoDifficultyAttributes(
+    attrs = TaikoDifficultyAttributes(
         stamina=stamina_value, rhythm=rhythm_value, color=color_value,
         reading=reading_value, great_hit_window=great,
         ok_hit_window=adjusted.hit_windows.od_ok or 0.0,
@@ -146,6 +158,45 @@ def _taiko_attributes(
         clock_rate=adjusted.clock_rate,
         ar=adjusted.ar, cs=adjusted.cs, hp=adjusted.hp, od=adjusted.od,
     )
+    return attrs, values
+
+
+def _taiko_object_strains(
+        raw_start: Any, values: Any, attrs: TaikoDifficultyAttributes,
+) -> TaikoObjectStrains:
+    count = len(raw_start)
+    padded = np.zeros((count, 5), dtype=np.float64)
+    if len(values) > 0:
+        padded[count - len(values):] = values
+    return TaikoObjectStrains(
+        time=raw_start,
+        rhythm=padded[:, 0],
+        reading=padded[:, 1],
+        color=padded[:, 2],
+        stamina=padded[:, 3],
+        mono_stamina=padded[:, 4],
+        attributes=attrs,
+    )
+
+
+def _taiko_attributes(
+        base: tuple[float, float, float, float],
+        slider_multiplier: float,
+        is_convert: bool,
+        mods: PerformanceMods,
+        overrides: tuple[Any, Any, Any, Any],
+        raw_start: Any,
+        raw_type: Any,
+        tp_time: Any,
+        tp_beat: Any,
+        ep_time: Any,
+        ep_scroll: Any,
+) -> TaikoDifficultyAttributes:
+    attrs, _ = _taiko_compute(
+        base, slider_multiplier, is_convert, mods, overrides,
+        raw_start, raw_type, tp_time, tp_beat, ep_time, ep_scroll,
+    )
+    return attrs
 
 
 def calculate_taiko(
@@ -243,3 +294,94 @@ def calculate_taiko_bytes(
         raw_start, obj_type[:objects][order],
         tp_time[:timings], tp_beat[:timings], ep_time[:effects], ep_scroll[:effects],
     )
+
+
+def calculate_taiko_object_strains(
+        pm: PerformanceBeatmap,
+        mods: PerformanceMods,
+        *,
+        ar_override: float | tuple[float, bool] | None,
+        cs_override: float | tuple[float, bool] | None,
+        hp_override: float | tuple[float, bool] | None,
+        od_override: float | tuple[float, bool] | None,
+        objects: list[TaikoObject] | None = None,
+) -> TaikoObjectStrains:
+    if objects is None:
+        objects = convert_to_taiko_objects(pm, mods)
+    count = len(objects)
+    raw_start = np.fromiter((obj.start_time for obj in objects), dtype=np.float64, count=count)
+    attrs, values = _taiko_compute(
+        (pm.base_cs, pm.base_ar, pm.base_od, pm.base_hp), pm.slider_multiplier, pm.is_convert,
+        mods, (ar_override, cs_override, hp_override, od_override),
+        raw_start,
+        np.fromiter((obj.hit_type.value for obj in objects), dtype=np.int64, count=count),
+        np.array([point.time for point in pm.timing_points], dtype=np.float64),
+        np.array([point.beat_len for point in pm.timing_points], dtype=np.float64),
+        np.array([point.time for point in pm.effect_points], dtype=np.float64),
+        np.array([getattr(point, "scroll_speed", 1.0) for point in pm.effect_points], dtype=np.float64),
+    )
+    return _taiko_object_strains(raw_start, values, attrs)
+
+
+def calculate_taiko_object_strains_bytes(
+        data: bytes,
+        mods: PerformanceMods,
+        *,
+        ar_override: float | tuple[float, bool] | None,
+        cs_override: float | tuple[float, bool] | None,
+        hp_override: float | tuple[float, bool] | None,
+        od_override: float | tuple[float, bool] | None,
+        max_objects: int | None,
+) -> TaikoObjectStrains | None:
+    if max_objects is not None and max_objects < 1:
+        return None
+    buf = np.frombuffer(data, dtype=np.uint8)
+    lines, sections, count = scan_lines(buf, *_SECTION_NAMES)
+    if count < 0:
+        return None
+    ok, obj_time, obj_type, objects, tp_time, tp_beat, timings, ep_time, ep_scroll, effects = scan_taiko(
+        buf, lines, sections, count, -1 if max_objects is None else max_objects,
+        *decimal_table(data, buf, lines, sections, count),
+    )
+    if not ok:
+        return None
+    order = np.argsort(obj_time[:objects], kind="stable")
+    raw_start = obj_time[order]
+    if objects >= 2 and (
+        objects > 30000 or raw_start[-1] - raw_start[0] > _DAY_MS
+        or (objects > 400 and bool(np.any(raw_start[400:] - raw_start[:-400] < 1000.0)))
+        or (objects > 1000 and bool(np.any(raw_start[1000:] - raw_start[:-1000] < 10000.0)))
+    ):
+        return None
+
+    base_ar = base_cs = base_hp = base_od = 5.0
+    slider_multiplier = 1.4
+    has_ar = False
+    try:
+        for index in np.flatnonzero(sections[:count] == SECTION_DIFFICULTY):
+            key, _, value = data[lines[index, 0]:lines[index, 1]].partition(b":")
+            if key == b"ApproachRate":
+                base_ar = float(value)
+                has_ar = True
+            elif key == b"CircleSize":
+                base_cs = float(value)
+            elif key == b"HPDrainRate":
+                base_hp = float(value)
+            elif key == b"OverallDifficulty":
+                base_od = float(value)
+                if not has_ar:
+                    base_ar = base_od
+            elif key == b"SliderMultiplier":
+                slider_multiplier = float(value)
+            elif key == b"SliderTickRate":
+                float(value)
+    except ValueError:
+        return None
+
+    attrs, values = _taiko_compute(
+        (base_cs, base_ar, base_od, base_hp), slider_multiplier, False,
+        mods, (ar_override, cs_override, hp_override, od_override),
+        raw_start, obj_type[:objects][order],
+        tp_time[:timings], tp_beat[:timings], ep_time[:effects], ep_scroll[:effects],
+    )
+    return _taiko_object_strains(raw_start, values, attrs)

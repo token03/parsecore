@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 from typing import Any
 
@@ -238,6 +239,129 @@ if njit is not None:
             weight *= 0.94
         return math.sqrt(difficulty) * 4.59
 
+    @njit(cache=True)
+    def _catch_movement_strains(
+            pos: Any, time: Any, hyper: Any, dash: Any, parents: Any, n_raw: int,
+            rate: float, scale: float,
+    ) -> tuple[float, Any]:
+        count = time.shape[0]
+        per_raw = np.zeros((n_raw, 4), dtype=np.float64)
+        if count < 2:
+            return 0.0, per_raw
+        distance = np.zeros(count - 1, dtype=np.float64)
+        exact = np.zeros(count - 1, dtype=np.float64)
+        strain_time = np.zeros(count - 1, dtype=np.float64)
+        player_pos = 0.0
+        current_strain = 0.0
+        section_peak = 0.0
+        section_end = 0.0
+        peaks = [0.0]
+
+        for j in range(1, count):
+            idx = j - 1
+            normalized = _f32(pos[j] * scale)
+            last_normalized = _f32(pos[j - 1] * scale)
+            start = time[j] / rate
+            delta = (time[j] - time[j - 1]) / rate
+            interval = max(delta, 40.0)
+            strain_time[idx] = interval
+            last_player = last_normalized if j == 1 else player_pos
+            player_pos = min(max(last_player, _f32(normalized - 25.0)), _f32(normalized + 25.0))
+            moved = _f32(player_pos - last_player)
+            exact_moved = _f32(normalized - last_player)
+            distance[idx] = moved
+            exact[idx] = exact_moved
+            if hyper[j - 1]:
+                player_pos = normalized
+
+            if idx == 0:
+                section_end = math.ceil(start / 750.0) * 750.0
+            while start > section_end:
+                peaks.append(section_peak)
+                prev_time = time[j - 1] / rate if idx > 0 else 0.0
+                section_peak = current_strain * 0.2 ** ((section_end - prev_time) / 1000.0)
+                section_end += 750.0
+
+            weighted = interval + 13.0 + 3.0 / rate
+            cube = (weighted / 1000.0) ** 3
+            dist_term = abs(moved) ** 1.3 / 510.0
+            addition = dist_term
+            anti_flow_term = 0.0
+            previous_interval = strain_time[idx - 1] if idx > 0 else 0.0
+            previous_moved = distance[idx - 1] if idx > 0 else 0.0
+            if abs(moved) > 0.1:
+                if idx >= 1 and abs(previous_moved) > 0.1 and (moved > 0.0) != (previous_moved > 0.0):
+                    bonus = _f32(min(abs(moved), 50.0) / 50.0)
+                    anti_flow = max(_f32(min(abs(previous_moved), 70.0) / 70.0), 0.38)
+                    anti_flow_term = 21.0 / math.sqrt(previous_interval + 16.0) * bonus * anti_flow * max(1.0 - cube, 0.0)
+                    addition += anti_flow_term
+                addition += 12.5 * _f32(min(abs(moved), _f32(41.0 * 2.0))) / _f32(41.0 * 6.0) / math.sqrt(weighted)
+
+            linear = 0
+            for back in range(min(idx, 10)):
+                previous = idx - back - 1
+                past_moved = distance[previous]
+                if (moved > 0.0) != (past_moved > 0.0) or moved == 0.0 or past_moved == 0.0:
+                    break
+                spacing = abs(moved / interval)
+                past_spacing = abs(past_moved / strain_time[previous])
+                if abs(spacing / past_spacing - 1.0) > 0.05:
+                    break
+                linear += 1
+            linear_decay = 0.7 ** float(linear)
+            addition *= linear_decay
+
+            dash_term = 0.0
+            if dash[j - 1] <= 20.0:
+                edge_bonus = 0.0 if hyper[j - 1] else 5.7
+                dash_mult = edge_bonus * _f32(_f32(20.0 - dash[j - 1]) / 20.0) * (min(interval * rate, 265.0) / 265.0) ** 1.5
+                dash_term = addition * dash_mult
+                addition *= 1.0 + dash_mult
+            if hyper[j - 1]:
+                dash_term += abs(exact_moved) / max(weighted, 1.0)
+
+            last_exact = exact[idx - 1] if idx > 0 else 0.0
+            last_last_exact = exact[idx - 2] if idx > 1 else 0.0
+            last_last_interval = strain_time[idx - 2] if idx > 1 else 0.0
+            if (
+                    idx >= 2
+                    and abs(exact_moved) <= 82.0
+                    and abs(_f32(exact_moved + last_exact)) <= 1.1920928955078125e-07
+                    and abs(_f32(last_exact + last_last_exact)) <= 1.1920928955078125e-07
+                    and abs(interval - previous_interval) <= 2.220446049250313e-16
+                    and abs(previous_interval - last_last_interval) <= 2.220446049250313e-16
+            ):
+                addition = 0.0
+
+            current_strain *= 0.2 ** (delta / 1000.0)
+            current_strain += addition / weighted
+            section_peak = max(current_strain, section_peak)
+
+            p = parents[j]
+            if 0 <= p < n_raw:
+                if current_strain > per_raw[p, 0]:
+                    per_raw[p, 0] = current_strain
+                d_val = (dist_term * linear_decay) / weighted
+                if d_val > per_raw[p, 1]:
+                    per_raw[p, 1] = d_val
+                af_val = (anti_flow_term * linear_decay) / weighted
+                if af_val > per_raw[p, 2]:
+                    per_raw[p, 2] = af_val
+                ds_val = dash_term / weighted
+                if ds_val > per_raw[p, 3]:
+                    per_raw[p, 3] = ds_val
+
+        peaks.append(section_peak)
+        ordered = np.sort(np.array(peaks))[::-1]
+        difficulty = 0.0
+        weight = 1.0
+        for peak in ordered:
+            if peak <= 0.0:
+                break
+            difficulty += peak * weight
+            weight *= 0.94
+        return math.sqrt(difficulty) * 4.59, per_raw
+
 
 def calculate_catch(
         pm: PerformanceBeatmap,
@@ -276,6 +400,45 @@ def calculate_catch(
         n_fruits=count.fruits, n_droplets=count.droplets, n_tiny_droplets=count.tiny_droplets,
         is_convert=pm.is_convert, ar=adjusted.ar, cs=adjusted.cs,
         hp=adjusted.hp, od=adjusted.od, clock_rate=adjusted.clock_rate,
+    )
+
+
+def calculate_catch_object_strains(
+        pm: PerformanceBeatmap,
+        mods: PerformanceMods,
+        *,
+        ar_override: float | tuple[float, bool] | None,
+        cs_override: float | tuple[float, bool] | None,
+        hp_override: float | tuple[float, bool] | None,
+        od_override: float | tuple[float, bool] | None,
+) -> CatchObjectStrains:
+    adjusted = AdjustedBeatmapAttributes.create(
+        base_cs=pm.base_cs, base_ar=pm.base_ar,
+        base_od=pm.base_od, base_hp=pm.base_hp,
+        mode=GameMode.CATCH, mods=mods,
+        ar_override=as_override(ar_override),
+        cs_override=as_override(cs_override),
+        hp_override=as_override(hp_override),
+        od_override=as_override(od_override),
+    )
+    raw_times = np.fromiter((obj.start_time for obj in pm.hit_objects), dtype=np.float64, count=len(pm.hit_objects))
+    raw_x = np.fromiter((obj.pos.x for obj in pm.hit_objects), dtype=np.float64, count=len(pm.hit_objects))
+    count = ObjectCountBuilder(1 << 62)
+    objects = convert_objects(pm, count, mods.reflection, mods.hardrock_offsets, adjusted.cs, fast=True)
+    size = len(objects)
+    positions = np.empty(size, dtype=np.float64)
+    times = np.empty(size, dtype=np.float64)
+    for i, obj in enumerate(objects):
+        positions[i] = obj.effective_x()
+        times[i] = obj.start_time
+    parents = (
+        np.clip(np.searchsorted(raw_times, times, side="right") - 1, 0, len(raw_times) - 1)
+        if len(raw_times) > 0
+        else np.empty(0, dtype=np.int64)
+    )
+    return _catch_object_strains(
+        positions, times, parents, raw_times, raw_x,
+        count.fruits, count.droplets, count.tiny_droplets, adjusted, pm.is_convert,
     )
 
 
@@ -502,6 +665,190 @@ if njit is not None:
         return True, positions, sorted_times, fruits, droplets, tiny
 
 
+    @njit(cache=True)
+    def catch_convert_with_parents(
+            kind: Any, ox: Any, start: Any, duration: Any, repeats: Any, expected: Any, ctrl: Any,
+            cx: Any, cy: Any, ctype: Any, tp_time: Any, tp_beat: Any, dp_time: Any, dp_sv: Any,
+            slider_multiplier: float, tick_rate: float, version: int,
+            hr_offsets: bool, mirror: bool,
+    ) -> tuple[bool, Any, Any, Any, int, int, int]:
+        n = len(kind)
+        capacity = n + 16
+        xs = np.empty(capacity, dtype=np.float64)
+        offsets = np.empty(capacity, dtype=np.float64)
+        times = np.empty(capacity, dtype=np.float64)
+        parent_ids = np.empty(capacity, dtype=np.int64)
+        size = 0
+        fruits = 0
+        droplets = 0
+        tiny = 0
+        state = np.array([1337, 842502087, 3579807591, 273326509, 0, 32], dtype=np.int64)
+        hr = np.zeros(3, dtype=np.float64)
+        empty = np.empty(0, dtype=np.float64)
+        empty_i = np.empty(0, dtype=np.int64)
+
+        for i in range(n):
+            if kind[i] == 0:
+                fruits += 1
+                x_offset = _hr_offset(ox[i], start[i], hr, state) if hr_offsets else 0.0
+                if size == capacity:
+                    capacity *= 2
+                    xs = np.concatenate((xs, np.empty(capacity - size)))
+                    offsets = np.concatenate((offsets, np.empty(capacity - size)))
+                    times = np.concatenate((times, np.empty(capacity - size)))
+                    parent_ids = np.concatenate((parent_ids, np.empty(capacity - size, dtype=np.int64)))
+                xs[size] = ox[i]
+                offsets[size] = x_offset
+                times[size] = start[i]
+                parent_ids[size] = i
+                size += 1
+            elif kind[i] == 1:
+                a = ctrl[i, 0]
+                b = ctrl[i, 1]
+                has_expected = not math.isnan(expected[i])
+                ok, px, _py, lengths = catch_curve(
+                    cx[a:b], cy[a:b], ctype[a:b], expected[i] if has_expected else 0.0, has_expected,
+                )
+                if not ok:
+                    return False, empty, empty, empty_i, 0, 0, 0
+                path_dist = lengths[-1] if len(lengths) > 0 else 0.0
+                t = np.searchsorted(tp_time, start[i], side="right")
+                beat_len = tp_beat[max(0, t - 1)] if len(tp_time) > 0 else 1000.0
+                d = np.searchsorted(dp_time, start[i], side="right")
+                sv = dp_sv[d - 1] if d > 0 else 1.0
+                sv_beat = -100.0 / sv
+                if sv_beat < 0.0:
+                    multiplier = _f64(-sv_beat)
+                    if multiplier <= 10.0:
+                        multiplier = 10.0
+                    elif multiplier >= 10000.0:
+                        multiplier = 10000.0
+                    multiplier /= 100.0
+                else:
+                    multiplier = 1.0
+                velocity = 100.0 * slider_multiplier / (beat_len * multiplier)
+                if velocity == 0.0 or tick_rate == 0.0:
+                    return False, empty, empty, empty_i, 0, 0, 0
+                if version < 8:
+                    tick_multiplier = 1.0 / sv if sv != 0.0 else math.inf
+                else:
+                    tick_multiplier = 1.0
+                tick_dist = velocity * beat_len / tick_rate * tick_multiplier
+                spans = repeats[i] + 1
+                span_duration = float(spans) * path_dist / velocity / float(spans)
+                effective_x = ox[i]
+                if effective_x <= 0.0:
+                    effective_x = 0.0
+                elif effective_x >= _PLAYFIELD_WIDTH:
+                    effective_x = _PLAYFIELD_WIDTH
+                positions, stream_times, kinds, tiny_count = _catch_stream(
+                    effective_x, px, lengths, start[i], span_duration, velocity,
+                    tick_dist, path_dist, spans,
+                )
+                last_cp_x = cx[b - 1] if b > a else 0.0
+                hr[0] = 1.0
+                hr[1] = _f64(ox[i] + last_cp_x)
+                hr[2] = start[i]
+                advance = tiny_count
+                for k in range(len(kinds)):
+                    if kinds[k]:
+                        droplets += 1
+                        advance += 1
+                    else:
+                        fruits += 1
+                    if size == capacity:
+                        capacity *= 2
+                        xs = np.concatenate((xs, np.empty(capacity - size)))
+                        offsets = np.concatenate((offsets, np.empty(capacity - size)))
+                        times = np.concatenate((times, np.empty(capacity - size)))
+                        parent_ids = np.concatenate((parent_ids, np.empty(capacity - size, dtype=np.int64)))
+                    xs[size] = positions[k]
+                    offsets[size] = 0.0
+                    times[size] = stream_times[k]
+                    parent_ids[size] = i
+                    size += 1
+                tiny += tiny_count
+                if hr_offsets:
+                    for _ in range(advance):
+                        _rng_next(state)
+            elif hr_offsets:
+                for _ in range(_banana_count(start[i], start[i] + duration[i])):
+                    for _ in range(4):
+                        _rng_next(state)
+
+        xs = xs[:size]
+        offsets = offsets[:size]
+        times = times[:size]
+        parent_ids = parent_ids[:size]
+        if mirror:
+            for k in range(size):
+                xs[k] = _f64(_PLAYFIELD_WIDTH - xs[k])
+                offsets[k] = -offsets[k]
+        keys = times.copy()
+        for k in range(size):
+            if math.isnan(keys[k]):
+                return False, empty, empty, empty_i, 0, 0, 0
+            if keys[k] == 0.0 and math.copysign(1.0, keys[k]) < 0.0:
+                keys[k] = -5e-324
+        order = np.argsort(keys, kind="mergesort")
+        positions = np.empty(size, dtype=np.float64)
+        sorted_times = np.empty(size, dtype=np.float64)
+        sorted_parents = np.empty(size, dtype=np.int64)
+        for k in range(size):
+            j = order[k]
+            value = _f64(xs[j] + offsets[j])
+            if value <= 0.0:
+                value = 0.0
+            elif value >= _PLAYFIELD_WIDTH:
+                value = _PLAYFIELD_WIDTH
+            positions[k] = value
+            sorted_times[k] = times[j]
+            sorted_parents[k] = parent_ids[j]
+        return True, positions, sorted_times, sorted_parents, fruits, droplets, tiny
+
+
+@dataclass(frozen=True, slots=True)
+class CatchObjectStrains:
+    time: Any
+    x: Any
+    movement: Any
+    distance: Any
+    anti_flow: Any
+    dash: Any
+    attributes: CatchDifficultyAttributes
+
+
+def _catch_object_strains(
+        positions: Any, times: Any, parents: Any, raw_times: Any, raw_x: Any,
+        fruits: int, droplets: int, tiny: int,
+        adjusted: AdjustedBeatmapAttributes, is_convert: bool,
+) -> CatchObjectStrains:
+    half_width = f32(calculate_catch_width(adjusted.cs) * 0.5)
+    half_width = f32(half_width * f32(1.0 - f32(max(f32(adjusted.cs - 5.5), 0.0) * 0.0625)))
+    scale = f32(CatchDifficultyObject.NORMALIZED_HALF_CATCHER_WIDTH / half_width)
+    hyper_width = f32(calculate_catch_width(adjusted.cs) / 2.0) / f32(0.8)
+    hyper, dash = _catch_hyper(positions, times, hyper_width)
+    stars, per_raw = _catch_movement_strains(
+        positions, times, hyper, dash, parents, len(raw_times), adjusted.clock_rate, scale,
+    )
+    attrs = CatchDifficultyAttributes(
+        stars=float(stars),
+        preempt=adjusted.hit_windows.ar or 0.0,
+        n_fruits=fruits, n_droplets=droplets, n_tiny_droplets=tiny,
+        is_convert=is_convert, ar=adjusted.ar, cs=adjusted.cs,
+        hp=adjusted.hp, od=adjusted.od, clock_rate=adjusted.clock_rate,
+    )
+    return CatchObjectStrains(
+        time=raw_times,
+        x=raw_x,
+        movement=per_raw[:, 0],
+        distance=per_raw[:, 1],
+        anti_flow=per_raw[:, 2],
+        dash=per_raw[:, 3],
+        attributes=attrs,
+    )
+
+
 def _catch_attributes(
         positions: Any, times: Any, fruits: int, droplets: int, tiny: int,
         adjusted: AdjustedBeatmapAttributes, is_convert: bool,
@@ -616,3 +963,93 @@ def calculate_catch_bytes(
     if not ok:
         return None
     return _catch_attributes(positions, times, fruits, droplets, tiny, adjusted, False)
+
+
+def calculate_catch_object_strains_bytes(
+        data: bytes,
+        mods: PerformanceMods,
+        *,
+        ar_override: float | tuple[float, bool] | None,
+        cs_override: float | tuple[float, bool] | None,
+        hp_override: float | tuple[float, bool] | None,
+        od_override: float | tuple[float, bool] | None,
+        max_objects: int | None,
+) -> CatchObjectStrains | None:
+    if max_objects is not None and max_objects < 1:
+        return None
+    buf = np.frombuffer(data, dtype=np.uint8)
+    lines, sections, count = scan_lines(buf, *_SECTION_NAMES)
+    if count < 0:
+        return None
+    ok, version = find_version(buf, lines, count, 14)
+    if not ok:
+        return None
+    (
+        ok, kind, ox, oy, start, duration, repeats, expected, ctrl, objects,
+        cx, cy, ctype, tp_time, tp_beat, timings, dp_time, dp_sv, difficulties, deferred,
+    ) = scan_catch(
+        buf, lines, sections, count, -1 if max_objects is None else max_objects,
+        *decimal_table(data, buf, lines, sections, count),
+    )
+    if not ok:
+        return None
+    try:
+        for index, a, b in deferred.tolist():
+            expected[index] = float(data[a:b])
+    except ValueError:
+        return None
+    order = np.argsort(start[:objects], kind="stable")
+    kind = kind[order]
+    ox = ox[order]
+    start = start[order]
+    repeats = repeats[order]
+    if objects >= 2 and (objects > 500000 or start[-1] - start[0] > _DAY_MS):
+        return None
+    sliders = kind == 1
+    if np.any(sliders & ((repeats > 1000) | (np.abs(ox) > 10000.0) | (np.abs(oy[order]) > 10000.0))):
+        return None
+
+    base = {b"ApproachRate": 5.0, b"CircleSize": 5.0, b"HPDrainRate": 5.0, b"OverallDifficulty": 5.0}
+    slider_multiplier = 1.4
+    tick_rate = 1.0
+    has_ar = False
+    try:
+        for index in np.flatnonzero(sections[:count] == SECTION_DIFFICULTY):
+            key, _, value = data[lines[index, 0]:lines[index, 1]].partition(b":")
+            if key in base:
+                base[key] = float(value)
+                if key == b"ApproachRate":
+                    has_ar = True
+                elif key == b"OverallDifficulty" and not has_ar:
+                    base[b"ApproachRate"] = base[key]
+            elif key == b"SliderMultiplier":
+                slider_multiplier = float(value)
+            elif key == b"SliderTickRate":
+                tick_rate = float(value)
+    except ValueError:
+        return None
+
+    adjusted = AdjustedBeatmapAttributes.create(
+        base_cs=base[b"CircleSize"], base_ar=base[b"ApproachRate"],
+        base_od=base[b"OverallDifficulty"], base_hp=base[b"HPDrainRate"],
+        mode=GameMode.CATCH, mods=mods,
+        ar_override=as_override(ar_override),
+        cs_override=as_override(cs_override),
+        hp_override=as_override(hp_override),
+        od_override=as_override(od_override),
+    )
+    try:
+        ok, positions, times, parents, fruits, droplets, tiny = catch_convert_with_parents(
+            kind, ox, start, duration[:objects][order], repeats, expected[:objects][order],
+            ctrl[:objects][order], cx, cy, ctype,
+            tp_time[:timings], tp_beat[:timings], dp_time[:difficulties], dp_sv[:difficulties],
+            slider_multiplier, tick_rate, version,
+            bool(mods.hardrock_offsets), mods.reflection == Reflection.HORIZONTAL,
+        )
+    except ZeroDivisionError:
+        return None
+    if not ok:
+        return None
+    return _catch_object_strains(
+        positions, times, parents, start, ox, fruits, droplets, tiny, adjusted, False,
+    )
