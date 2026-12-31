@@ -179,14 +179,8 @@ impl ReadingContext<'_> {
         {
             return false;
         }
-        let default_fade_in = 400.0 * (self.preempt / MIN_PREEMPT).min(1.0);
-        let fade_in = if self.timing.is_slider(index) {
-            default_fade_in
-        } else {
-            self.preempt * 0.4
-        };
         let since_appearing = self.preempt - (time[index] - time[index - 1]);
-        since_appearing <= 0.0 || since_appearing >= fade_in + self.preempt * 0.3
+        since_appearing <= 0.0 || since_appearing >= self.preempt * 0.7
     }
 }
 

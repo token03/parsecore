@@ -53,12 +53,7 @@ fn object_difficulty(
     fade_in: f64,
 ) -> [f64; 2] {
     let fade_start = timing.time[index] - preempt;
-    let fade_out = fade_start
-        + if timing.is_slider(index) {
-            fade_in
-        } else {
-            preempt * 0.4
-        };
+    let fade_out = fade_start + preempt * 0.4;
     let mut elapsed = 0.0;
     let mut proximity = 1.0;
     let mut repeats = 0.0;
