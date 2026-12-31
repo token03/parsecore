@@ -158,6 +158,15 @@ pub fn aim_difficulty(strains: &[f64], start: &[f64]) -> f64 {
                 peak = peak.max(strain);
             } else {
                 section_end = section_begin + SECTION;
+                if peak == 0.0
+                    && stored.total_time + SECTION > MAX_STORED_TIME
+                    && stored.total_time + SECTION - SECTION == stored.total_time
+                {
+                    while time > section_end && section_end - section_begin == SECTION {
+                        section_begin = section_end;
+                        section_end += SECTION;
+                    }
+                }
             }
         }
         let strain = strains[index];

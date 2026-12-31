@@ -406,11 +406,9 @@ impl Parser {
             self.map.objects_pruned = true;
             return None;
         }
-        let mut fields = uncommented(line).split(|&byte| byte == b',');
-        let pos = self.position(fields.next()?, fields.next()?)?;
-        let time = number(fields.next()?)?;
-        let flags = integer(fields.next()?)?;
-        let sound = integer(fields.next()?)? as u8;
+        let line = uncommented(line);
+        let (pos, time, flags, sound, rest) = self.object_header(line)?;
+        let mut fields = rest.split(|&byte| byte == b',');
 
         let kind = if flags & 1 != 0 {
             check_samples(fields.next())?;
@@ -461,6 +459,27 @@ impl Parser {
             kind,
         });
         Some(())
+    }
+
+    fn object_header<'a>(&self, line: &'a [u8]) -> Option<(Pos, f64, i32, u8, &'a [u8])> {
+        if let Some(([x, y, time, flags, sound], rest)) = unsigned_header(line)
+            && x <= MAX_COORDINATE as i32
+            && y <= MAX_COORDINATE as i32
+        {
+            return Some((
+                Pos::new(x as f32, y as f32),
+                f64::from(time),
+                flags,
+                sound as u8,
+                rest,
+            ));
+        }
+        let mut fields = line.splitn(6, |&byte| byte == b',');
+        let pos = self.position(fields.next()?, fields.next()?)?;
+        let time = number(fields.next()?)?;
+        let flags = integer(fields.next()?)?;
+        let sound = integer(fields.next()?)? as u8;
+        Some((pos, time, flags, sound, fields.next().unwrap_or_default()))
     }
 
     fn position(&self, x: &[u8], y: &[u8]) -> Option<Pos> {
@@ -570,6 +589,25 @@ fn uncommented(line: &[u8]) -> &[u8] {
     }
     let comment = line.windows(2).position(|pair| pair == b"//");
     &line[..comment.unwrap_or(line.len())]
+}
+
+fn unsigned_header(mut line: &[u8]) -> Option<([i32; 5], &[u8])> {
+    let mut fields = [0; 5];
+    for field in &mut fields {
+        let mut digits = 0;
+        while let Some(&byte @ b'0'..=b'9') = line.get(digits) {
+            if digits == 9 {
+                return None;
+            }
+            *field = *field * 10 + i32::from(byte - b'0');
+            digits += 1;
+        }
+        if digits == 0 {
+            return None;
+        }
+        line = line[digits..].strip_prefix(b",")?;
+    }
+    Some((fields, line))
 }
 
 fn check_samples(samples: Option<&[u8]>) -> Option<()> {

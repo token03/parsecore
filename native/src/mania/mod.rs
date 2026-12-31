@@ -22,6 +22,7 @@ struct Note {
     start: f64,
     end: f64,
     column: usize,
+    sort_time: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -82,12 +83,13 @@ impl Calculator {
                 }
                 Note {
                     start: object.time,
+                    sort_time: object.time.round_ties_even() as i32,
                     end: object.time + duration.unwrap_or(0.0),
                     column: (object.pos.x / column_width).floor().min(columns - 1.0) as usize,
                 }
             })
             .collect();
-        legacy_sort(&mut notes, |note| note.start.round_ties_even() as i32);
+        legacy_sort(&mut notes, |note| note.sort_time);
         Self {
             notes,
             columns: columns as usize,
@@ -154,17 +156,33 @@ impl Calculator {
             [individual[index] * strain_decay(INDIVIDUAL_DECAY, elapsed)
                 + overall[index] * strain_decay(OVERALL_DECAY, elapsed)]
         });
-        weighted_sum(peaks.concat().into_iter(), DECAY_WEIGHT) * DIFFICULTY_MULTIPLIER
+        weighted_sum(peaks.into_iter().flatten(), DECAY_WEIGHT) * DIFFICULTY_MULTIPLIER
     }
 
     fn walk(&self, clock_rate: f64, mut visit: impl FnMut(Step)) {
         let mut held: Vec<Option<Held>> = vec![None; self.columns];
         let mut columns = vec![0.0; self.columns];
         let (mut highest, mut overall) = (0.0_f64, 1.0);
+        let mut latest_end = f64::NEG_INFINITY;
         let mut last_delta = (0.0, 1.0);
         for (index, note) in self.notes.iter().enumerate() {
             let (start, end) = (note.start / clock_rate, note.end / clock_rate);
-            let previous = held[note.column].replace(Held {
+            let previous = held[note.column];
+            let mut hold_factor = 1.0;
+            let mut overlaps = false;
+            let mut closest_release = (end - start).abs();
+            if latest_end > start + 1.0 {
+                for other in held.iter().flatten().filter(|other| other.is_context) {
+                    if start > other.start + 1.0 {
+                        if other.end > end + 1.0 {
+                            hold_factor = 1.25;
+                        }
+                        overlaps |= other.end > start + 1.0 && end > other.end + 1.0;
+                    }
+                    closest_release = closest_release.min((end - other.end).abs());
+                }
+            }
+            held[note.column] = Some(Held {
                 start,
                 end,
                 is_context: index > 0,
@@ -172,27 +190,7 @@ impl Calculator {
             if index == 0 {
                 continue;
             }
-
-            let others = held
-                .iter()
-                .enumerate()
-                .filter(|&(column, _)| column != note.column)
-                .map(|(_, held)| held)
-                .chain([&previous])
-                .flatten()
-                .filter(|held| held.is_context);
-            let mut hold_factor = 1.0;
-            let mut overlaps = false;
-            let mut closest_release = (end - start).abs();
-            for other in others {
-                if start > other.start + 1.0 {
-                    if other.end > end + 1.0 {
-                        hold_factor = 1.25;
-                    }
-                    overlaps |= other.end > start + 1.0 && end > other.end + 1.0;
-                }
-                closest_release = closest_release.min((end - other.end).abs());
-            }
+            latest_end = latest_end.max(end);
             let release_bonus = if overlaps {
                 logistic(closest_release, 30.0, 0.27, 1.0)
             } else {

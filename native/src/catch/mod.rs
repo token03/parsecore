@@ -47,6 +47,7 @@ struct Step {
     previous_time: f64,
     object: usize,
     moved: f32,
+    distance: f64,
     exact: f32,
     reach: Reach,
 }
@@ -142,7 +143,7 @@ impl<'a> Calculator<'a> {
 
     pub fn strains(&self, settings: &Settings) -> Strains {
         let steps = self.steps(settings);
-        let movement = Movement::new(&steps, settings.clock_rate);
+        let movement = Movement::new(&steps, settings.clock_rate, true);
         let objects = &self.map.objects;
         let hardest = |value: &dyn Fn(usize) -> f64| {
             let mut values = vec![0.0_f64; objects.len()];
@@ -186,6 +187,7 @@ impl<'a> Calculator<'a> {
                     previous_time: pair[0].time,
                     object: pair[1].object,
                     moved: to - from,
+                    distance: f64::from((to - from).abs()).powf(1.3) / 510.0,
                     exact: x - from,
                     reach,
                 }
@@ -195,14 +197,18 @@ impl<'a> Calculator<'a> {
 }
 
 impl Movement {
-    fn new(steps: &[Step], clock_rate: f64) -> Self {
+    fn new(steps: &[Step], clock_rate: f64, with_components: bool) -> Self {
         let interval =
             |step: &Step| ((step.time - step.previous_time) / clock_rate).max(MIN_INTERVAL);
         let intervals: Vec<f64> = steps.iter().map(interval).collect();
         let mut movement = Self {
             start: steps.iter().map(|step| step.time / clock_rate).collect(),
             strains: Vec::with_capacity(steps.len()),
-            components: Vec::with_capacity(steps.len()),
+            components: if with_components {
+                Vec::with_capacity(steps.len())
+            } else {
+                Vec::new()
+            },
         };
         let mut strain = 0.0;
         for (index, step) in steps.iter().enumerate() {
@@ -210,7 +216,9 @@ impl Movement {
             let delta = (step.time - step.previous_time) / clock_rate;
             strain = strain * strain_decay(STRAIN_DECAY, delta) + components.total;
             movement.strains.push(strain);
-            movement.components.push(components);
+            if with_components {
+                movement.components.push(components);
+            }
         }
         movement
     }
@@ -220,11 +228,10 @@ impl Components {
     fn new(steps: &[Step], intervals: &[f64], index: usize, clock_rate: f64) -> Self {
         let step = &steps[index];
         let interval = intervals[index];
-        let moved = f64::from(step.moved.abs());
         let weighted_time = interval + 13.0 + 3.0 / clock_rate;
         let previous = index.checked_sub(1).map(|index| &steps[index]);
 
-        let distance = moved.powf(1.3) / 510.0;
+        let distance = step.distance;
         let mut anti_flow = 0.0;
         let mut spacing = 0.0;
         if step.moved.abs() > 0.1 {
@@ -301,11 +308,11 @@ fn alternates_in_place(steps: &[Step], intervals: &[f64], index: usize) -> bool 
 }
 
 fn stars(steps: &[Step], clock_rate: f64) -> f64 {
-    let Movement { start, strains, .. } = Movement::new(steps, clock_rate);
+    let Movement { start, strains, .. } = Movement::new(steps, clock_rate, false);
     let peaks = section_peaks([&strains], &start, SECTION, |index, elapsed| {
         [strains[index] * strain_decay(STRAIN_DECAY, elapsed)]
     });
-    weighted_sum(peaks.concat().into_iter(), DECAY_WEIGHT).sqrt() * DIFFICULTY_MULTIPLIER
+    weighted_sum(peaks.into_iter().flatten(), DECAY_WEIGHT).sqrt() * DIFFICULTY_MULTIPLIER
 }
 
 fn same_field(a: &Settings, b: &Settings) -> bool {

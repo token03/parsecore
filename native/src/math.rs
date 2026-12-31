@@ -70,5 +70,9 @@ pub fn erf_inv(x: f64) -> f64 {
 }
 
 pub fn sort_descending(values: &mut [f64]) {
-    values.sort_unstable_by(|a, b| b.total_cmp(a));
+    if values.iter().any(|value| value.is_sign_negative()) {
+        values.sort_unstable_by(|a, b| b.total_cmp(a));
+    } else {
+        values.sort_unstable_by_key(|value| std::cmp::Reverse(value.to_bits()));
+    }
 }

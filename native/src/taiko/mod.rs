@@ -55,6 +55,7 @@ struct Tempo {
     rhythm: Rhythm,
     colour: Vec<f64>,
     stamina: Stamina,
+    mechanical: std::cell::OnceCell<Mechanical>,
 }
 
 struct Stamina {
@@ -87,6 +88,7 @@ impl Tempo {
             clock_rate,
             rhythm: Rhythm::new(&of_hits(&start), &of_hits(&delta)),
             colour: colour_strains(notes, &delta),
+            mechanical: Default::default(),
             stamina: Stamina::new(notes, &start, &decay),
             start,
             delta,
@@ -257,36 +259,31 @@ impl<'a> Calculator<'a> {
             let decays = [decay, decay, colour_decay, decay];
             std::array::from_fn(|skill| strains[skill][index] * decays[skill])
         });
-        let sums: [f64; 4] = std::array::from_fn(|skill| {
-            weighted_sum(peaks.iter().map(|peak| peak[skill]), DECAY_WEIGHT)
-        });
-        let rhythm_skill = sums[0] * RHYTHM_MULTIPLIER;
-        let reading_skill = sums[1] * READING_MULTIPLIER;
-        let colour_skill = sums[2] * COLOUR_MULTIPLIER;
-        let stamina_skill = sums[3] * STAMINA_MULTIPLIER;
-
-        let mono_peaks = section_peaks(
-            [&tempo.stamina.mono_strains],
-            &tempo.start,
-            SECTION,
-            |_, _| [0.0],
-        );
-        let mono_stamina =
-            weighted_sum(mono_peaks.concat().into_iter(), DECAY_WEIGHT) * STAMINA_MULTIPLIER;
-
-        let multipliers = [
-            RHYTHM_MULTIPLIER * (stamina_skill * colour_skill).powf(0.1),
-            READING_MULTIPLIER,
-            COLOUR_MULTIPLIER,
-            STAMINA_MULTIPLIER * stamina_length_bonus(&tempo.stamina.strains, sums[3]),
-        ];
-        let combine = |strains: [f64; 4]| {
-            let scaled: [f64; 4] = std::array::from_fn(|skill| strains[skill] * multipliers[skill]);
-            combined_strain(scaled)
+        let skill = |i: usize| weighted_sum(peaks.iter().map(|peak| peak[i]), DECAY_WEIGHT);
+        let rhythm_skill = skill(0) * RHYTHM_MULTIPLIER;
+        let reading_skill = skill(1) * READING_MULTIPLIER;
+        let mechanical = tempo
+            .mechanical
+            .get_or_init(|| Mechanical::new(tempo, skill(2), skill(3)));
+        let colour_skill = mechanical.colour;
+        let stamina_skill = mechanical.stamina;
+        let rhythm_multiplier = RHYTHM_MULTIPLIER * (stamina_skill * colour_skill).powf(0.1);
+        let combine = |rhythm: f64, reading: f64, movement: f64| {
+            let rhythm = rhythm * rhythm_multiplier;
+            let reading = reading * READING_MULTIPLIER;
+            (movement + rhythm * rhythm + reading * reading).sqrt()
         };
-        let combined_rating = weighted_sum(peaks.iter().map(|&peak| combine(peak)), DECAY_WEIGHT);
-        let combined: Vec<f64> = (0..self.notes.list.len())
-            .map(|index| combine(strains.map(|strains| strains[index])))
+        let combined_rating = weighted_sum(
+            peaks
+                .iter()
+                .map(|&[r, v, c, s]| combine(r, v, mechanical_strain(c, s, mechanical.multiplier))),
+            DECAY_WEIGHT,
+        );
+        let combined: Vec<f64> = rhythm
+            .iter()
+            .zip(&reading)
+            .zip(&mechanical.strains)
+            .map(|((&r, &v), &movement)| combine(r, v, movement))
             .filter(|&strain| strain > 0.0)
             .collect();
         if combined.is_empty() || combined_rating == 0.0 {
@@ -302,7 +299,7 @@ impl<'a> Calculator<'a> {
             colour: colour_skill * share,
             stamina: stamina_skill * share,
             mono_stamina_factor: if stamina_skill >= f64::EPSILON {
-                (mono_stamina / stamina_skill).powi(5)
+                (mechanical.mono / stamina_skill).powi(5)
             } else {
                 1.0
             },
@@ -469,9 +466,44 @@ fn stamina_length_bonus(strains: &[f64], difficulty: f64) -> f64 {
     1.0 + 0.15 * reverse_lerp(count, MIN_COUNT, 1555.0)
 }
 
-fn combined_strain([rhythm, reading, colour, stamina]: [f64; 4]) -> f64 {
+struct Mechanical {
+    colour: f64,
+    stamina: f64,
+    mono: f64,
+    multiplier: f64,
+    strains: Vec<f64>,
+}
+
+impl Mechanical {
+    fn new(tempo: &Tempo, colour: f64, stamina: f64) -> Self {
+        let mono = section_peaks(
+            [&tempo.stamina.mono_strains],
+            &tempo.start,
+            SECTION,
+            |_, _| [0.0],
+        );
+        let multiplier = STAMINA_MULTIPLIER * stamina_length_bonus(&tempo.stamina.strains, stamina);
+        let strains = tempo
+            .colour
+            .iter()
+            .zip(&tempo.stamina.strains)
+            .map(|(&c, &s)| mechanical_strain(c, s, multiplier))
+            .collect();
+        Self {
+            colour: colour * COLOUR_MULTIPLIER,
+            stamina: stamina * STAMINA_MULTIPLIER,
+            mono: weighted_sum(mono.into_iter().flatten(), DECAY_WEIGHT) * STAMINA_MULTIPLIER,
+            multiplier,
+            strains,
+        }
+    }
+}
+
+fn mechanical_strain(colour: f64, stamina: f64, multiplier: f64) -> f64 {
+    let colour = colour * COLOUR_MULTIPLIER;
+    let stamina = stamina * multiplier;
     let mechanical = colour * colour.sqrt() + stamina * stamina.sqrt();
-    (mechanical * mechanical.cbrt() + rhythm * rhythm + reading * reading).sqrt()
+    mechanical * mechanical.cbrt()
 }
 
 fn consistency(mut strains: Vec<f64>) -> f64 {
