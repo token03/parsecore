@@ -1,0 +1,17 @@
+[package]
+name = "parsecore-native"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "parsecore_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+numpy = "0.28"
+pyo3 = { version = "0.28", features = ["abi3-py310"] }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
