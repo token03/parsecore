@@ -6,7 +6,8 @@ const HARD_ROCK: u32 = 1 << 4;
 const DOUBLE_TIME: u32 = 1 << 6;
 const HALF_TIME: u32 = 1 << 8;
 const NIGHTCORE: u32 = 1 << 9;
-const SUPPORTED: u32 = EASY | HIDDEN | HARD_ROCK | DOUBLE_TIME | HALF_TIME | NIGHTCORE;
+const FLASHLIGHT: u32 = 1 << 10;
+const SUPPORTED: u32 = EASY | HIDDEN | HARD_ROCK | DOUBLE_TIME | HALF_TIME | NIGHTCORE | FLASHLIGHT;
 
 pub const PREEMPT: DifficultyRange = DifficultyRange(1800.0, 1200.0, 450.0);
 
@@ -26,6 +27,10 @@ impl Mods {
 
     pub fn hidden(self) -> bool {
         self.0 & HIDDEN != 0
+    }
+
+    pub fn flashlight(self) -> bool {
+        self.0 & FLASHLIGHT != 0
     }
 
     pub fn hard_rock(self) -> bool {

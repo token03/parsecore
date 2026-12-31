@@ -127,6 +127,7 @@ pub struct Geometry {
     pub radius: f64,
     pub small_circle_bonus: f64,
     pub stacked: Vec<Pos>,
+    pub stacked_end: Vec<Pos>,
     pub jump: Vec<f64>,
     pub lazy_jump: Vec<f64>,
     pub travel: Vec<f64>,
@@ -136,18 +137,18 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    pub fn new(objects: &mut Objects, settings: &Settings) -> Self {
+    pub fn new(objects: &mut Objects, settings: &Settings, flashlight: bool) -> Self {
         if settings.mods.hard_rock() {
             objects.flip();
         }
-        let geometry = Self::measure(objects, settings);
+        let geometry = Self::measure(objects, settings, flashlight);
         if settings.mods.hard_rock() {
             objects.flip();
         }
         geometry
     }
 
-    fn measure(objects: &Objects, settings: &Settings) -> Self {
+    fn measure(objects: &Objects, settings: &Settings, flashlight: bool) -> Self {
         let list = &objects.list;
         let count = list.len();
         let cs_offset = (settings.cs - 5.0) / 5.0;
@@ -156,7 +157,7 @@ impl Geometry {
         let normalize = NORMALIZED_RADIUS / radius;
 
         let heights = stack_heights(objects, settings.preempt());
-        let offsets: Vec<Pos> = heights
+        let mut offsets: Vec<Pos> = heights
             .iter()
             .zip(list)
             .map(|(&height, object)| {
@@ -229,7 +230,17 @@ impl Geometry {
             );
         }
 
+        let stacked_end = if flashlight {
+            for (offset, object) in offsets.iter_mut().zip(list) {
+                *offset = object.end_pos() + *offset;
+            }
+            offsets
+        } else {
+            Vec::new()
+        };
+
         Self {
+            stacked_end,
             radius: f64::from(radius),
             small_circle_bonus: (1.0 + (30.0 - f64::from(radius)) / 70.0).max(1.0),
             stacked,

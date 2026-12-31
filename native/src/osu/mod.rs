@@ -1,4 +1,5 @@
 mod aim;
+mod flashlight;
 mod geometry;
 mod reading;
 mod speed;
@@ -30,8 +31,10 @@ pub struct Difficulty {
     pub aim: f64,
     pub speed: f64,
     pub reading: f64,
+    pub flashlight: Option<f64>,
     pub speed_notes: f64,
     pub overall_difficulty: f64,
+    cognition: f64,
     great_window: f64,
     ok_window: f64,
 }
@@ -105,13 +108,21 @@ impl<'a> Shared<'a> {
         .evaluate()
     }
 
-    fn difficulty(&self, aim: f64, speed: &SpeedRating, reading: &[f64]) -> Difficulty {
-        let reading = strain_rating(harmonic_sum(reduced_strains(reading, &self.timing), 1.0));
+    fn difficulty(
+        &self,
+        aim: f64,
+        speed: &SpeedRating,
+        reading: f64,
+        flashlight: Option<f64>,
+    ) -> Difficulty {
+        let cognition = cognition_performance(reading, flashlight);
         Difficulty {
-            stars: star_rating([aim, speed.rating, reading]),
+            stars: star_rating([performance(aim), performance(speed.rating), cognition]),
             aim,
             speed: speed.rating,
             reading,
+            flashlight,
+            cognition,
             speed_notes: speed.notes,
             overall_difficulty: self.overall_difficulty,
             great_window: self.great_window,
@@ -164,7 +175,10 @@ impl Calculator {
             if results[first].is_some() {
                 continue;
             }
-            let geometry = Geometry::new(&mut self.objects, &settings[first]);
+            let with_flashlight = settings[first..]
+                .iter()
+                .any(|s| s.mods.flashlight() && same_geometry(s, &settings[first]));
+            let geometry = Geometry::new(&mut self.objects, &settings[first], with_flashlight);
             for second in first..settings.len() {
                 if results[second].is_some() || !same_geometry(&settings[first], &settings[second])
                 {
@@ -176,18 +190,27 @@ impl Calculator {
                 let aim = aim_rating(aim_difficulty(strains.get(1..).unwrap_or_default(), times));
                 let speed = SpeedRating::new(&shared.speed(&geometry));
                 let reading = shared.reading(&geometry);
+                let mut reading_ratings = [None; 2];
+                let mut flashlight_ratings = None;
                 for third in second..settings.len() {
                     if results[third].is_none()
                         && same_geometry(&settings[second], &settings[third])
                         && settings[second].clock_rate == settings[third].clock_rate
                         && settings[second].od == settings[third].od
                     {
-                        let reading = if settings[third].mods.hidden() {
-                            &reading.hidden
-                        } else {
-                            &reading.visible
-                        };
-                        results[third] = Some(shared.difficulty(aim, &speed, reading));
+                        let mods = settings[third].mods;
+                        let index = usize::from(mods.hidden());
+                        let reading = *reading_ratings[index].get_or_insert_with(|| {
+                            let strains = [&reading.visible, &reading.hidden][index];
+                            let reduced = reduced_strains(strains, &shared.timing);
+                            strain_rating(harmonic_sum(reduced, 1.0))
+                        });
+                        let fl = mods.flashlight().then(|| {
+                            let ratings = flashlight_ratings
+                                .get_or_insert_with(|| flashlight::ratings(&shared, &geometry));
+                            ratings[index]
+                        });
+                        results[third] = Some(shared.difficulty(aim, &speed, reading, fl));
                     }
                 }
             }
@@ -207,7 +230,7 @@ impl Calculator {
     }
 
     pub fn strains(&mut self, settings: Settings) -> Strains {
-        let geometry = Geometry::new(&mut self.objects, &settings);
+        let geometry = Geometry::new(&mut self.objects, &settings, false);
         let shared = Shared::new(&self.objects, settings);
         let Reading { visible, hidden } = shared.reading(&geometry);
         Strains {
@@ -224,7 +247,7 @@ impl Calculator {
     }
 
     pub fn factors(&mut self, settings: Settings) -> Factors {
-        let geometry = Geometry::new(&mut self.objects, &settings);
+        let geometry = Geometry::new(&mut self.objects, &settings, false);
         let shared = Shared::new(&self.objects, settings);
         let aim = shared.aim(&geometry, true);
         let speed = shared.speed(&geometry);
@@ -244,7 +267,7 @@ impl Calculator {
         let flow = peaks_of(&aim.flow);
         let tap = harmonic_sum(speed.tap, SPEED_HARMONIC_SCALE);
         Factors {
-            stars: star_rating([aim_total, strain_rating(speed_sum)]),
+            stars: star_rating([aim_total, strain_rating(speed_sum)].map(performance)),
             aim: aim_total,
             speed: strain_rating(speed_sum),
             slider: (aim_total - aim_of(&aim.without_sliders)).max(0.0),
@@ -273,8 +296,29 @@ fn performance(rating: f64) -> f64 {
     4.0 * rating.powi(3)
 }
 
-fn star_rating<const N: usize>(ratings: [f64; N]) -> f64 {
-    (norm(NORM_EXPONENT, ratings.map(performance)) * PERFORMANCE_MULTIPLIER).cbrt()
+fn cognition_performance(reading: f64, flashlight: Option<f64>) -> f64 {
+    let reading = performance(reading);
+    let Some(rating) = flashlight else {
+        return reading;
+    };
+    let flashlight = 25.0 * rating.powi(2);
+    if reading <= 0.0 {
+        return flashlight;
+    }
+    if flashlight <= 0.0 {
+        return reading;
+    }
+    norm(
+        NORM_EXPONENT,
+        [
+            reading,
+            flashlight * (flashlight / reading).clamp(0.25, 1.0),
+        ],
+    )
+}
+
+fn star_rating<const N: usize>(components: [f64; N]) -> f64 {
+    (norm(NORM_EXPONENT, components) * PERFORMANCE_MULTIPLIER).cbrt()
 }
 
 impl Difficulty {
@@ -299,7 +343,7 @@ impl Difficulty {
             aim,
             self.max_speed_performance(objects),
             accuracy,
-            performance(self.reading),
+            self.cognition,
         ];
         norm(NORM_EXPONENT, components) * PERFORMANCE_MULTIPLIER
     }

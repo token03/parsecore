@@ -124,6 +124,7 @@ impl<'a> Calculator<'a> {
         } else {
             0.0
         };
+        let length_bonus = 0.95 + 0.3 * (combo / 2500.0).min(1.0) + long_map_bonus;
         let ar_factor = 1.0
             + 0.1 * (ar - 9.0).max(0.0)
             + 0.1 * (ar - 10.0).max(0.0)
@@ -136,9 +137,14 @@ impl<'a> Calculator<'a> {
             1.01 + 0.04 * (11.0 - ar.min(11.0))
         };
         (5.0 * (difficulty.stars / 0.0049).max(1.0) - 4.0).powi(2) / 100_000.0
-            * (0.95 + 0.3 * (combo / 2500.0).min(1.0) + long_map_bonus)
+            * length_bonus
             * ar_factor
             * hidden_factor
+            * if difficulty.mods.flashlight() {
+                1.35 * length_bonus
+            } else {
+                1.0
+            }
     }
 
     pub fn strains(&self, settings: &Settings) -> Strains {

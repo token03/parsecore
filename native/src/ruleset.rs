@@ -25,15 +25,23 @@ pub fn difficulties(map: &Beatmap, settings: &[Settings]) -> Result<Evaluation, 
         Mode::Osu => {
             let mut calculator = osu::Calculator::new(map)?;
             let difficulties = calculator.difficulties(settings);
-            let rate = |difficulty: &osu::Difficulty| Difficulty {
-                stars: difficulty.stars,
-                max_pp: calculator.max_performance(difficulty, true),
-                max_pp_classic: calculator.max_performance(difficulty, false),
-                skills: vec![
+            let rate = |difficulty: &osu::Difficulty| {
+                let mut skills =
+                    Vec::with_capacity(3 + usize::from(difficulty.flashlight.is_some()));
+                skills.extend([
                     ("aim", difficulty.aim),
                     ("speed", difficulty.speed),
                     ("reading", difficulty.reading),
-                ],
+                ]);
+                if let Some(rating) = difficulty.flashlight {
+                    skills.push(("flashlight", rating));
+                }
+                Difficulty {
+                    stars: difficulty.stars,
+                    max_pp: calculator.max_performance(difficulty, true),
+                    max_pp_classic: calculator.max_performance(difficulty, false),
+                    skills,
+                }
             };
             (
                 calculator.max_combo(),

@@ -4,7 +4,7 @@ use crate::math::strain_decay;
 pub const MIN_DELTA: f64 = 25.0;
 
 pub struct Timing<'a> {
-    objects: &'a [Object],
+    pub objects: &'a [Object],
     pub clock_rate: f64,
     pub time: Vec<f64>,
     pub start: Vec<f64>,

@@ -14,11 +14,12 @@ class Difficulty:
     """Performance points of a perfect score with the Classic mod."""
     max_combo: int
     skills: dict[str, float]
+    """Skill ratings, including flashlight on osu! maps with FL."""
 
 class Beatmap:
     """A parsed ``.osu`` file, evaluated in the mode it was made for.
 
-    Mods are the game's legacy bit flags. EZ, HD, HR, DT, NC and HT are supported.
+    Mods are the game's legacy bit flags. EZ, HD, HR, DT, NC, HT and FL are supported.
     ``ar``, ``cs`` and ``od`` replace the map's own values and are not changed by mods.
     """
 
@@ -45,7 +46,7 @@ class Beatmap:
         cs: float | None = None,
         od: float | None = None,
     ) -> dict[str, float]:
-        """Structural factors of an osu! map, without its reading difficulty."""
+        """Structural factors of an osu! map, excluding reading and flashlight."""
 
     def strains(
         self,

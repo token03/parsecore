@@ -317,7 +317,7 @@ impl Difficulty {
         let unstable_rate = self.unstable_rate(hits, 1.0);
         let difficult_hits = hits * self.consistency;
         self.difficulty_performance(hits, difficult_hits, unstable_rate, lazer) * 1.08
-            + self.accuracy_performance(difficult_hits, unstable_rate) * 1.1
+            + self.accuracy_performance(hits, difficult_hits, unstable_rate) * 1.1
     }
 
     fn difficulty_performance(
@@ -342,26 +342,40 @@ impl Difficulty {
         let base = 5.0 * (self.stars * rhythm_penalty / 0.11).max(1.0) - 4.0;
         let hidden_bonus = match (self.mods.hidden(), lazer) {
             (false, _) => 0.0,
+            (true, _) if self.mods.flashlight() => 0.1,
             (true, true) => 0.1 * 0.2,
             (true, false) if self.mods.easy() => 0.1 * 0.5,
             (true, false) => 0.1,
+        };
+        let length_bonus = 1.0 + 0.25 * difficult_hits / (difficult_hits + 4000.0);
+        let flashlight_bonus = if self.mods.flashlight() {
+            (1.05 - (self.mono_stamina_factor / 50.0).min(1.0) * length_bonus).max(1.0)
+        } else {
+            1.0
         };
         let mono_exponent = 2.0 + self.mono_stamina_factor;
         let mono_shift = 500.0 - 100.0 * (self.mono_stamina_factor * 3.0);
         (base.powi(3) / 69052.51).min(base.powf(2.25) / 1250.0)
             * (1.0 + 0.10 * (self.stars - 10.0).max(0.0))
-            * (1.0 + 0.25 * difficult_hits / (difficult_hits + 4000.0))
+            * length_bonus
             * (1.0 + hidden_bonus)
+            * flashlight_bonus
             * erf(mono_shift / (2_f64.sqrt() * unstable_rate)).powf(mono_exponent)
     }
 
-    fn accuracy_performance(&self, difficult_hits: f64, unstable_rate: f64) -> f64 {
+    fn accuracy_performance(&self, hits: f64, difficult_hits: f64, unstable_rate: f64) -> f64 {
         let hidden_bonus = if self.mods.hidden() { 1.075 } else { 1.0 };
+        let memory_bonus = if self.mods.hidden() && self.mods.flashlight() {
+            (1.05 * (hits / 1500.0).powf(0.3).min(1.15)).max(1.0)
+        } else {
+            1.0
+        };
         470.0
             * 0.9885_f64.powf(unstable_rate)
             * (1.0 + (50.0 / unstable_rate).powi(2) * self.stars.powf(2.8) / 600.0)
             * hidden_bonus
             * (1.0 + 0.3 * difficult_hits / (difficult_hits + 4000.0))
+            * memory_bonus
     }
 
     fn unstable_rate(&self, hits: f64, accuracy: f64) -> f64 {
